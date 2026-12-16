@@ -4,9 +4,13 @@ import PackageDescription
 let package = Package(
     name: "HeatWatch",
     platforms: [.macOS(.v14)],
-    products: [.executable(name: "HeatWatch", targets: ["HeatWatch"])],
+    products: [
+        .library(name: "HeatWatchCore", targets: ["HeatWatchCore"]),
+        .executable(name: "HeatWatch", targets: ["HeatWatch"])
+    ],
     targets: [
         .target(name: "Hardware", linkerSettings: [.linkedFramework("IOKit")]),
-        .executableTarget(name: "HeatWatch", dependencies: ["Hardware"])
+        .target(name: "HeatWatchCore", dependencies: ["Hardware"]),
+        .executableTarget(name: "HeatWatch", dependencies: ["HeatWatchCore"])
     ]
 )

@@ -1,4 +1,5 @@
 # Swift build output and local workspace state
+.audit/
 .build/
 .swiftpm/
 DerivedData/

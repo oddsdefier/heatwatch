@@ -1,9 +1,29 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-mkdir -p .build
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/heatwatch-tests.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+trap 'exit 1' HUP INT TERM
+
+printf 'module Hardware {\n header "%s/Sources/Hardware/include/Hardware.h"\n export *\n}\n' "$PWD" \
+    > "$scratch/module.modulemap"
+
+xcrun clang -Wall -Wextra -Werror -I Sources/Hardware/include \
+    -c Sources/Hardware/Hardware.c -o "$scratch/Hardware.o"
+
 swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
-    Sources/HeatWatch/HeatStatus.swift Sources/HeatWatch/Models.swift \
-    Sources/HeatWatch/SamplingRules.swift Sources/HeatWatch/Sharing.swift \
-    Tests/*.swift -o .build/heatwatch-checks
-.build/heatwatch-checks
+    -parse-as-library -whole-module-optimization -emit-module -emit-object \
+    -module-name HeatWatchCore \
+    -I "$scratch" \
+    Sources/HeatWatchCore/*.swift \
+    -emit-module-path "$scratch/HeatWatchCore.swiftmodule" \
+    -o "$scratch/HeatWatchCore.o"
+
+swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
+    -I "$scratch" \
+    Tests/*.swift "$scratch/HeatWatchCore.o" "$scratch/Hardware.o" \
+    -framework IOKit -framework CoreFoundation \
+    -o "$scratch/checks"
+
+"$scratch/checks"
+sh scripts/test-ui.sh

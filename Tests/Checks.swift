@@ -1,9 +1,13 @@
 @main
 struct Checks {
-    static func main() throws {
-        HeatStatusChecks.run()
-        SamplingChecks.run()
+    static func main() async throws {
+        HardwareChecks.run()
+        try ThermalAssessmentChecks.run()
+        SamplingEngineChecks.run()
+        await ProcessControllerChecks.run()
+        await MonitorAndAlertsChecks.run()
+        CLIChecks.run()
         try SharingChecks.run()
-        print("All deterministic checks passed.")
+        print("All deterministic core interface checks passed.")
     }
 }
