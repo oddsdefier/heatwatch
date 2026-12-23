@@ -1,5 +1,4 @@
 #!/bin/sh
-# Check a PR. Needs PR_TITLE, PR_BODY, BASE_SHA, and HEAD_SHA.
 set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp "${TMPDIR:-/tmp}/heatwatch-pr.XXXXXX")

@@ -1,5 +1,4 @@
 #!/bin/sh
-# Check that a release tag matches the source version and points to a commit on main.
 set -eu
 cd "$(dirname "$0")/.."
 tag=${1:?usage: check-release.sh vX.Y.Z}

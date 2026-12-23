@@ -1,6 +1,4 @@
 #!/bin/sh
-# Check a commit message or PR title and body. Usage: check-message.sh FILE
-# The Git hook and CI both use this file, so the rules stay in one place.
 set -eu
 file=${1:?usage: check-message.sh FILE}
 types='feat|fix|docs|style|refactor|test|chore|ci|build|perf'
@@ -15,7 +13,6 @@ fail() {
 
 subject=$(head -n 1 "$file")
 
-# Block credit lines only. HeatWatch detects AI tools, so their names are valid text.
 if grep -Eiq "^[^[:alnum:]]*(co-authored-by|signed-off-by|made[- ]with|claude-session)[: ].*($tools|https?://)|(generated|written|created) (by|with) .{0,3}($tools)|https?://claude\.ai/code|noreply@anthropic\.com" "$file"; then
     fail "remove the AI or tool credit."
 fi

@@ -6,7 +6,6 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-  # The release workflow runs these checks before it creates a draft.
   workflow_call:
 
 permissions:
