@@ -65,5 +65,12 @@ jobs:
             echo "::error::A release for $GITHUB_REF_NAME already exists. This job never overwrites it."
             exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
-            --title "HeatWatch ${GITHUB_REF_NAME#v}" "$RUNNER_TEMP"/dist/*
+          if ! gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
+            --title "HeatWatch ${GITHUB_REF_NAME#v}" "$RUNNER_TEMP"/dist/*; then
+            # A failed upload can leave an incomplete draft. Remove it so a rerun can start again.
+            if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true ]; then
+              gh release delete "$GITHUB_REF_NAME" --yes
+            fi
+            echo "::error::Could not create the draft release."
+            exit 1
+          fi
