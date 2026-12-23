@@ -39,6 +39,9 @@ The workflow never publishes a release or replaces an existing one.
 2. Review the notes for the private data listed above.
 3. Publish the draft on GitHub.
 
+Publish only if the release workflow passed. If the draft job stopped early,
+delete its incomplete draft, then rerun the job.
+
 If a job gets no runner, rerun the failed job. If the checks find a defect, fix
 it and release a new version. Do not move a pushed tag.
 
