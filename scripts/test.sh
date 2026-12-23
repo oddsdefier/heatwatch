@@ -12,13 +12,10 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/heatwatch-tests.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 trap 'exit 1' HUP INT TERM
 
-printf 'module Hardware {\n header "%s/Sources/Hardware/include/Hardware.h"\n export *\n}\n' "$PWD" \
-    > "$scratch/module.modulemap"
-
 # Swift Build places modules beside the archive. Older SwiftPM uses Modules/.
 run_checks() {
     swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
-        -whole-module-optimization -I "$scratch" -I "$bin_dir" -I "$bin_dir/Modules" \
+        -whole-module-optimization -I Sources/Hardware/include -I "$bin_dir" -I "$bin_dir/Modules" \
         "$@" "$bin_dir/libHeatWatchCore.a" -framework IOKit -framework CoreFoundation \
         -o "$scratch/checks"
     "$scratch/checks"
