@@ -35,7 +35,6 @@ jobs:
     needs: checks
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    # Only this job can write. It does not run project code.
     permissions:
       contents: write
       id-token: write
@@ -61,16 +60,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+          existing=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name')
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$existing"; then
             echo "::error::A release for $GITHUB_REF_NAME already exists. This job never overwrites it."
             exit 1
           fi
-          if ! gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
-            --title "HeatWatch ${GITHUB_REF_NAME#v}" "$RUNNER_TEMP"/dist/*; then
-            # A failed upload can leave an incomplete draft. Remove it so a rerun can start again.
-            if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true ]; then
-              gh release delete "$GITHUB_REF_NAME" --yes
-            fi
-            echo "::error::Could not create the draft release."
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
+            --title "HeatWatch ${GITHUB_REF_NAME#v}"
+          if ! gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP"/dist/*; then
+            gh release delete "$GITHUB_REF_NAME" --yes
+            echo "::error::The upload failed. This job removed its incomplete draft."
             exit 1
           fi
