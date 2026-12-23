@@ -68,7 +68,10 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
             --title "HeatWatch ${GITHUB_REF_NAME#v}"
           if ! gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP"/dist/*; then
-            gh release delete "$GITHUB_REF_NAME" --yes
-            echo "::error::The upload failed. This job removed its incomplete draft."
+            if gh release delete "$GITHUB_REF_NAME" --yes; then
+              echo "::error::The upload failed. This job removed its incomplete draft."
+            else
+              echo "::error::The upload failed and the incomplete draft remains. Delete it, then rerun this job."
+            fi
             exit 1
           fi
