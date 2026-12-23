@@ -28,12 +28,12 @@ public enum HeatStatus: String, CaseIterable, Equatable, Sendable {
 
     public var guidance: String {
         switch self {
-        case .ok: return "CPU temperature is in the light-use range. macOS reports normal heat pressure."
-        case .warm: return "CPU temperature is elevated, which is common during active work. macOS reports normal heat pressure."
-        case .hot: return "CPU temperature is high, which can happen under heavy load. macOS reports normal heat pressure. Check likely contributors if it stays hot."
-        case .warning: return "macOS reports elevated heat pressure. Reduce heavy tasks and keep ventilation clear."
-        case .critical: return "macOS reports critical heat pressure. Pause heavy tasks and let your Mac cool with ventilation clear."
-        case .unavailable: return "CPU temperature or macOS heat pressure is unavailable. HeatWatch cannot assess the reading."
+        case .ok: return "CPU is cool. Heat pressure is normal."
+        case .warm: return "CPU is warm, as in active work. Heat pressure is normal."
+        case .hot: return "CPU is hot. Heat pressure is normal. If it stays hot, check likely contributors."
+        case .warning: return "Heat pressure is elevated. Reduce heavy tasks and keep vents clear."
+        case .critical: return "Heat pressure is critical. Pause heavy tasks and keep vents clear."
+        case .unavailable: return "CPU temperature or heat pressure is unavailable."
         }
     }
 }
@@ -210,6 +210,7 @@ public enum ContributorViewMode: String, CaseIterable, Hashable, Sendable {
     case apps
     case trees
     case processes
+    case agents
 }
 
 public enum ContributorSeverity: Equatable, Sendable {
@@ -238,10 +239,58 @@ public struct ProjectedContributors: Equatable, Sendable {
     public let scale: Double
 }
 
+public struct ProjectedAgentRow: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let agent: AgentContributor
+    public let control: ContributorControl
+    public let subtitle: String?
+    public let tooltip: String
+    public let displayedCPU: Double
+    public let barFraction: Double
+    public let severity: ContributorSeverity
+    public let isThrottled: Bool
+    public let isEmphasized: Bool
+    public let isDimmed: Bool
+}
+
+/// One row of the process list, with its display rules applied.
+public struct ProjectedProcessRow: Identifiable, Equatable, Sendable {
+    public let process: ProcessReading
+    public let control: ProcessControl
+    public let applicationPath: String?
+    public let policy: RowActionPolicy
+    public let subtitle: String?
+    public let tooltip: String
+    public let displayedCPU: Double
+    public let barFraction: Double
+    public let severity: ContributorSeverity
+    public let isEmphasized: Bool
+    public let isDimmed: Bool
+
+    public var id: String { "pid:\(process.pid)" }
+    public var hasActions: Bool { policy.canSignal || control.executablePath != nil }
+}
+
+public struct ProjectedAgents: Equatable, Sendable {
+    public let rows: [ProjectedAgentRow]
+    public let scale: Double
+    public let totalCPU: Double
+    public let totalMemoryMB: Int
+}
+
 /// Deep in-process assessment module owning status, budget, gate, trend slope, and contributor display projection.
 public enum ThermalAssessment {
     public static func status(for snapshot: Snapshot) -> HeatStatus {
         HeatStatus.evaluate(cpuTemperature: snapshot.cpuTemperature, thermalState: snapshot.thermalState)
+    }
+
+    /// Safe worker count for job flags. The minimum is 1, because job flags reject 0.
+    /// The budget can still advise 0 workers when it says stop.
+    public static func sustainedWorkers(for snapshot: Snapshot) -> Int {
+        let cores = snapshot.cpuCores > 0 ? snapshot.cpuCores : 4
+        let pCores = snapshot.performanceCores > 0 ? snapshot.performanceCores : max(1, cores / 2)
+        let budgetWorkers = budget(for: snapshot).recommendedWorkers ?? max(1, cores / 2)
+        return max(1, min(budgetWorkers, max(2, pCores)))
     }
 
     public static func budget(for snapshot: Snapshot) -> ThermalBudget {
@@ -459,10 +508,17 @@ public enum ThermalAssessment {
         return raw
     }
 
+    /// CPU percent that makes a contributor notable.
+    public static let notableCPU = 20.0
+    /// `heatwatch run` moves work to E-cores at this CPU temperature.
+    public static let throttleTemperature = 78.0
+    /// `heatwatch run` pauses work at this CPU temperature.
+    public static let pauseTemperature = 88.0
+
     public static func severity(rawCPU: Double, isSystem: Bool, isOrphaned: Bool = false) -> ContributorSeverity {
         if isSystem { return .system }
         if isOrphaned || rawCPU >= 60 { return .hot }
-        if rawCPU >= 20 { return .warm }
+        if rawCPU >= notableCPU { return .warm }
         return .low
     }
 
@@ -493,7 +549,7 @@ public enum ThermalAssessment {
             let totalMem = systemItems.reduce(0) { $0 + $1.memoryMB }
             let topNames = systemItems.prefix(3).map(\.name).joined(separator: ", ")
             let extra = systemItems.count > 3 ? " +\(systemItems.count - 3)" : ""
-            let summaryTooltip = "System services (\(topNames)\(extra)) · Now \(String(format: "%.1f%%", totalNow)) · Click to inspect processes"
+            let summaryTooltip = "System services (\(topNames)\(extra)) · Now \(String(format: "%.1f%%", totalNow))"
             let summary = Contributor(
                 id: "__macos_system__",
                 name: "macOS system",
@@ -509,7 +565,7 @@ public enum ThermalAssessment {
             }
         }
 
-        let rawScale = max(100, combined.map { max($0.0.cpu, $0.0.averageCPU) }.max() ?? 0)
+        let rawScale = max(100, combined.map { $0.0.effectiveCPU }.max() ?? 0)
         let cores = snapshot.cpuCores
         let rows = combined.map { item, ctrl, isSummary, customTooltip -> ProjectedContributorRow in
             let subtitle: String?
@@ -520,7 +576,9 @@ public enum ThermalAssessment {
             } else {
                 if ctrl.isStopped { subtitle = "paused" }
                 else if ctrl.isOrphaned { subtitle = "detached" }
-                else if item.burnSeconds >= 120 {
+                else if item.gpuPercent >= 10 {
+                    subtitle = "\(Int(item.gpuPercent.rounded()))% GPU"
+                } else if item.burnSeconds >= 120 {
                     subtitle = "\(max(1, Int((item.burnSeconds / 60).rounded())))m hot"
                 } else {
                     subtitle = nil
@@ -528,10 +586,14 @@ public enum ThermalAssessment {
                 var parts = [
                     String(format: "Now %.1f%% · %.0fs avg %.1f%%", item.cpu, snapshot.evidenceSeconds, item.averageCPU)
                 ]
+                if item.gpuPercent >= 1.0 {
+                    parts.append(String(format: "%.0f%% GPU (Metal)", item.gpuPercent))
+                }
                 if cores > 0 {
                     parts.append(String(format: "%.1f%% of %d-core chip", item.averageCPU / Double(cores), cores))
                 }
                 if item.memoryMB > 0 { parts.append("\(item.memoryMB) MB RAM") }
+                if item.wakeupsPerSec >= 100 { parts.append("\(Int(item.wakeupsPerSec.rounded())) wakeups/s") }
                 if item.diskMBPerSec >= 1.0 { parts.append(String(format: "%.1f MB/s disk", item.diskMBPerSec)) }
                 if item.burnSeconds >= 30 { parts.append("sustained \(Int(item.burnSeconds))s") }
                 parts.append(item.processCount == 0 ? "recently exited"
@@ -540,7 +602,7 @@ public enum ThermalAssessment {
             }
             let isDimmed = !isSummary && (item.processCount == 0 || ctrl.isStopped)
             let sev = severity(rawCPU: item.averageCPU, isSystem: isSummary || ctrl.isSystem, isOrphaned: ctrl.isOrphaned)
-            let emphasized = !isSummary && !isDimmed && (item.averageCPU >= 20 || ctrl.isOrphaned)
+            let emphasized = !isSummary && !isDimmed && (item.averageCPU >= notableCPU || ctrl.isOrphaned)
             return ProjectedContributorRow(
                 id: item.id,
                 contributor: item,
@@ -556,5 +618,130 @@ public enum ThermalAssessment {
             )
         }
         return ProjectedContributors(rows: rows, scale: rawScale)
+    }
+
+    /// Projects detected AI agents and local model trees into fixed display rows.
+    public static func projectAgents(
+        from observation: SampleObservation,
+        normalizeByChip: Bool,
+        throttledPIDs: Set<Int32> = [],
+        limit: Int = 5
+    ) -> ProjectedAgents {
+        let snapshot = observation.snapshot
+        let controls = observation.controls
+        let shown = Array(snapshot.agents.prefix(limit))
+        let rawScale = max(100, shown.map { $0.effectiveCPU }.max() ?? 0)
+        let cores = snapshot.cpuCores
+
+        let rows: [ProjectedAgentRow] = shown.map { agent in
+            let ctrl = controls.agentControl(for: agent.id)
+            let isThrottled = RowActionPolicy(control: ctrl, throttledPIDs: throttledPIDs).isThrottled
+            let subtitle: String? = {
+                if ctrl.isStopped { return "paused" }
+                if isThrottled { return "E-cores" }
+                if agent.isOrphaned { return "detached" }
+                if agent.burnSeconds >= 120 {
+                    return "\(max(1, Int((agent.burnSeconds / 60).rounded())))m hot"
+                }
+                if agent.processCount > 1 {
+                    return "\(agent.kind.shortLabel) · \(agent.processCount) procs"
+                }
+                return agent.kind.shortLabel
+            }()
+
+            var parts: [String] = [
+                agent.kind.rawValue,
+                String(format: "Now %.1f%% · %.0fs avg %.1f%%", agent.cpu, snapshot.evidenceSeconds, agent.averageCPU)
+            ]
+            if cores > 0 {
+                parts.append(String(format: "%.1f%% of %d-core chip", agent.averageCPU / Double(cores), cores))
+            }
+            if agent.memoryMB > 0 { parts.append("\(agent.memoryMB) MB RAM") }
+            if agent.diskMBPerSec >= 1.0 { parts.append(String(format: "%.1f MB/s disk", agent.diskMBPerSec)) }
+            if agent.burnSeconds >= 30 { parts.append("sustained \(Int(agent.burnSeconds))s") }
+            parts.append(agent.processCount == 1 ? "1 process" : "\(agent.processCount) processes")
+            if !agent.workerNames.isEmpty {
+                parts.append("workers: \(agent.workerNames.joined(separator: ", "))")
+            }
+            if isThrottled { parts.append("on E-cores") }
+            if ctrl.isStopped { parts.append("paused") }
+
+            let effectiveCPU = agent.effectiveCPU
+            let isDimmed = ctrl.isStopped || effectiveCPU < SamplingEngine.activeCPUThreshold
+            let sev = severity(rawCPU: effectiveCPU, isSystem: false, isOrphaned: agent.isOrphaned)
+            let emphasized = !isDimmed && (agent.averageCPU >= notableCPU || agent.isOrphaned)
+
+            return ProjectedAgentRow(
+                id: "agent:\(agent.id)",
+                agent: agent,
+                control: ctrl,
+                subtitle: subtitle,
+                tooltip: parts.joined(separator: " · "),
+                displayedCPU: normalizedCPU(agent.averageOrLiveCPU, cores: cores, normalize: normalizeByChip),
+                barFraction: agent.averageOrLiveCPU / rawScale,
+                severity: sev,
+                isThrottled: isThrottled,
+                isEmphasized: emphasized,
+                isDimmed: isDimmed
+            )
+        }
+
+        let totalCPU = snapshot.agents.reduce(0) { $0 + $1.averageOrLiveCPU }
+        let totalMem = snapshot.agents.reduce(0) { $0 + $1.memoryMB }
+        return ProjectedAgents(rows: rows, scale: rawScale, totalCPU: totalCPU, totalMemoryMB: totalMem)
+    }
+
+    public static func projectProcesses(
+        from observation: SampleObservation,
+        normalizeByChip: Bool,
+        throttledPIDs: Set<Int32> = [],
+        limit: Int = 5
+    ) -> [ProjectedProcessRow] {
+        let snapshot = observation.snapshot
+        let shown = snapshot.processes.prefix(limit)
+        let rawScale = max(100, shown.map(\.cpu).max() ?? 0)
+
+        return shown.map { process in
+            let owner = observation.controls.contributorControl(for: process.app, treeMode: false)
+            let own = observation.controls.processControl(for: process.pid)
+            let control = ProcessControl(
+                ppid: own.ppid,
+                bsdBirth: own.bsdBirth,
+                executablePath: own.executablePath,
+                isOwnUser: own.isOwnUser,
+                isStopped: own.isStopped,
+                isSystem: own.isSystem || owner.isSystem || process.pid == 0
+            )
+            let subtitle: String? = {
+                if control.isStopped { return "paused" }
+                if process.isOrphaned { return "detached" }
+                if let treeApp = process.treeApp, treeApp != process.name { return treeApp }
+                return process.name.hasPrefix(process.app) ? nil : process.app
+            }()
+
+            var parts = ["PID \(process.pid)", process.treeApp ?? process.app, String(format: "CPU %.1f%%", process.cpu)]
+            if process.gpuPercent >= 1.0 { parts.append(String(format: "GPU %.0f%%", process.gpuPercent)) }
+            if process.memoryMB > 0 { parts.append("\(process.memoryMB) MB RAM") }
+            if process.wakeupsPerSec >= 100 { parts.append("\(Int(process.wakeupsPerSec.rounded())) wakeups/s") }
+            if process.diskMBPerSec >= 1.0 { parts.append(String(format: "%.1f MB/s disk", process.diskMBPerSec)) }
+            if process.burnSeconds >= 30 { parts.append("sustained \(Int(process.burnSeconds))s") }
+            if process.isOrphaned { parts.append("detached from parent") }
+            if control.isStopped { parts.append("paused") }
+
+            return ProjectedProcessRow(
+                process: process,
+                control: control,
+                applicationPath: owner.primaryApplicationPath,
+                policy: RowActionPolicy(control: control.treeControl(pid: process.pid), throttledPIDs: throttledPIDs),
+                subtitle: subtitle,
+                tooltip: parts.joined(separator: " · "),
+                displayedCPU: normalizedCPU(process.cpu, cores: snapshot.cpuCores, normalize: normalizeByChip),
+                barFraction: process.cpu / rawScale,
+                severity: severity(rawCPU: process.cpu, isSystem: control.isSystem, isOrphaned: process.isOrphaned),
+                isEmphasized: !control.isStopped
+                    && ((process.cpu >= notableCPU && !control.isSystem) || process.isOrphaned),
+                isDimmed: control.isStopped
+            )
+        }
     }
 }

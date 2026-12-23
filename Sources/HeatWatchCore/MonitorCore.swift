@@ -106,15 +106,38 @@ public final class HoldTimer {
 
 // MARK: Pure thermal alert engine (zero Bundle.main or UNUserNotificationCenter coupling)
 
+public enum ThermalAlertActionKind: String, Equatable, Sendable {
+    case pressure
+    case sustainedHot
+    case orphan
+    case agentHot
+}
+
 public struct ThermalAlert: Equatable, Sendable {
     public let category: String
     public let title: String
     public let body: String
+    public let actionKind: ThermalAlertActionKind
+    public let targetPID: Int32?
+    public let targetBirth: UInt64
+    public let targetName: String?
 
-    public init(category: String, title: String, body: String) {
+    public init(
+        category: String,
+        title: String,
+        body: String,
+        actionKind: ThermalAlertActionKind = .pressure,
+        targetPID: Int32? = nil,
+        targetBirth: UInt64 = 0,
+        targetName: String? = nil
+    ) {
         self.category = category
         self.title = title
         self.body = body
+        self.actionKind = actionKind
+        self.targetPID = targetPID
+        self.targetBirth = targetBirth
+        self.targetName = targetName
     }
 }
 
@@ -156,11 +179,16 @@ public struct ThermalAlertEngine: Sendable {
         var emitted: [ThermalAlert] = []
         if status == .critical || status == .warning {
             let temp = snapshot.cpuTemperature.map { unit.format($0, decimals: 0, includeUnit: true) } ?? "unavailable"
+            let hotTarget = topActionableTarget(observation)
             if let alert = makeAlert(
                 category: "pressure",
-                title: status == .critical ? "Critical Heat Pressure" : "Elevated Heat Pressure",
-                body: "macOS reports \(snapshot.thermalState.rawValue.lowercased()) heat pressure (CPU \(temp)). \(topHint(observation))",
-                now: now
+                title: status == .critical ? "Critical heat pressure" : "Elevated heat pressure",
+                body: "CPU \(temp). \(topHint(observation))",
+                now: now,
+                actionKind: .pressure,
+                targetPID: hotTarget?.pid,
+                targetBirth: hotTarget?.birth ?? 0,
+                targetName: hotTarget?.name
             ) {
                 emitted.append(alert)
             }
@@ -171,11 +199,16 @@ public struct ThermalAlertEngine: Sendable {
             if hotSince == nil || now < hotSince! { hotSince = now }
             if let start = hotSince, now.timeIntervalSince(start) >= 120 {
                 let temp = snapshot.cpuTemperature.map { unit.format($0, decimals: 0, includeUnit: true) } ?? ""
+                let hotTarget = topActionableTarget(observation)
                 if let alert = makeAlert(
                     category: "sustained_hot",
-                    title: "Sustained High CPU Temperature",
-                    body: "CPU has stayed hot (\(temp)) for over 2 minutes. \(topHint(observation))",
-                    now: now
+                    title: "CPU still hot",
+                    body: "\(temp) after 2+ minutes. \(topHint(observation))",
+                    now: now,
+                    actionKind: hotTarget?.isAgent == true ? .agentHot : .sustainedHot,
+                    targetPID: hotTarget?.pid,
+                    targetBirth: hotTarget?.birth ?? 0,
+                    targetName: hotTarget?.name
                 ) {
                     emitted.append(alert)
                 }
@@ -186,11 +219,16 @@ public struct ThermalAlertEngine: Sendable {
 
         if let orphan = snapshot.orphanedProcesses.first, orphan.burnSeconds >= 300 {
             let mins = max(1, Int((orphan.burnSeconds / 60).rounded()))
+            let pCtrl = observation.controls.processControl(for: orphan.pid)
             if let alert = makeAlert(
                 category: "orphan_\(orphan.pid)",
-                title: "Background Process Burning CPU",
-                body: "\(orphan.name) (PID \(orphan.pid)) has used \(Int(orphan.cpu.rounded()))% CPU for ~\(mins)m while detached.",
-                now: now
+                title: "Detached process using CPU",
+                body: "\(orphan.name) (PID \(orphan.pid)): \(Int(orphan.cpu.rounded()))% CPU, busy ~\(mins)m.",
+                now: now,
+                actionKind: .orphan,
+                targetPID: pCtrl.isOwnUser && !pCtrl.isSystem ? orphan.pid : nil,
+                targetBirth: pCtrl.bsdBirth,
+                targetName: orphan.name
             ) {
                 emitted.append(alert)
             }
@@ -199,25 +237,56 @@ public struct ThermalAlertEngine: Sendable {
         return emitted
     }
 
-    private func topHint(_ observation: SampleObservation) -> String {
+    private func topActionableTarget(_ observation: SampleObservation) -> (pid: Int32, birth: UInt64, name: String, isAgent: Bool)? {
         let snapshot = observation.snapshot
-        let useTrees = !snapshot.treeContributors.isEmpty
-        let list = ThermalAssessment.preferredContributors(in: snapshot)
-        guard let top = list.first(where: {
-            !observation.controls.contributorControl(for: $0.id, treeMode: useTrees).isSystem && $0.averageCPU >= 20
-        }) else {
-            return "Open HeatWatch to inspect."
+        if let agent = snapshot.agents.first(where: { $0.effectiveCPU >= ThermalAssessment.notableCPU }) {
+            let ctrl = observation.controls.agentControl(for: agent.id)
+            if let pid = ctrl.primaryPID, ctrl.isOwnUser, !ctrl.isSystem, ctrl.primaryBSDBirth != 0 {
+                return (pid, ctrl.primaryBSDBirth, agent.name, true)
+            }
+        }
+        for (top, ctrl) in observation.controlledContributors {
+            if let pid = ctrl.primaryPID, ctrl.primaryBSDBirth != 0, ctrl.isOwnUser, !ctrl.isSystem,
+               top.averageCPU >= ThermalAssessment.notableCPU {
+                return (pid, ctrl.primaryBSDBirth, top.name, false)
+            }
+        }
+        return nil
+    }
+
+    private func topHint(_ observation: SampleObservation) -> String {
+        guard let top = observation.controlledContributors.first(where: {
+            !$0.control.isSystem && $0.contributor.averageCPU >= ThermalAssessment.notableCPU
+        })?.contributor else {
+            return "Open HeatWatch for details."
         }
         return "Likely contributor: \(top.name) (\(Int(top.averageCPU.rounded()))% avg)."
     }
 
-    private mutating func makeAlert(category: String, title: String, body: String, now: Date) -> ThermalAlert? {
+    private mutating func makeAlert(
+        category: String,
+        title: String,
+        body: String,
+        now: Date,
+        actionKind: ThermalAlertActionKind = .pressure,
+        targetPID: Int32? = nil,
+        targetBirth: UInt64 = 0,
+        targetName: String? = nil
+    ) -> ThermalAlert? {
         lastAlertDate = lastAlertDate.filter { now.timeIntervalSince($0.value) < cooldownSeconds && now >= $0.value }
         if let last = lastAlertDate[category], now.timeIntervalSince(last) < cooldownSeconds {
             return nil
         }
         lastAlertDate[category] = now
-        return ThermalAlert(category: category, title: title, body: body)
+        return ThermalAlert(
+            category: category,
+            title: title,
+            body: body,
+            actionKind: actionKind,
+            targetPID: targetPID,
+            targetBirth: targetBirth,
+            targetName: targetName
+        )
     }
 }
 
@@ -229,6 +298,20 @@ public struct SampleCompletionResult: Equatable, Sendable {
     public let shouldPublishUI: Bool
     public let alerts: [ThermalAlert]
     public let nextInterval: TimeInterval
+
+    public init(
+        accepted: Bool,
+        shouldResample: Bool,
+        shouldPublishUI: Bool,
+        alerts: [ThermalAlert],
+        nextInterval: TimeInterval
+    ) {
+        self.accepted = accepted
+        self.shouldResample = shouldResample
+        self.shouldPublishUI = shouldPublishUI
+        self.alerts = alerts
+        self.nextInterval = nextInterval
+    }
 }
 
 /// Pure stateful monitoring core owning sleep/wake generation fencing, in-flight coalescing,
@@ -287,7 +370,16 @@ public struct MonitorCore: Sendable {
             }
         }
         latestObservation = observation
-        latestHistory.append(HistoryPoint(date: snapshot.date, cpu: snapshot.cpuTemperature, gpu: snapshot.gpuTemperature))
+        latestHistory.append(HistoryPoint(
+            date: snapshot.date,
+            cpu: snapshot.cpuTemperature,
+            gpu: snapshot.gpuTemperature,
+            powerWatts: snapshot.systemPowerWatts,
+            likelyContributors: Self.historyContributors(from: observation),
+            thermalState: snapshot.thermalState,
+            memoryPressure: snapshot.memoryPressure,
+            swapUsedBytes: snapshot.memory.swapUsedBytes
+        ))
         latestHistory.removeAll { snapshot.date.timeIntervalSince($0.date) > 3600 }
         if latestHistory.count > 721 {
             latestHistory.removeFirst(latestHistory.count - 721)
@@ -339,11 +431,22 @@ public struct MonitorCore: Sendable {
         let warmingUp: Bool
         if let snap = latestObservation?.snapshot {
             status = ThermalAssessment.status(for: snap)
-            warmingUp = snap.evidenceSeconds < 14.5
+            warmingUp = snap.isWarmingUp
         } else {
             status = .unavailable
             warmingUp = true
         }
         return profile.interval(panelVisible: panelVisible, status: status, warmingUp: warmingUp)
+    }
+
+    /// Captures up to three instantaneous likely contributors for chart spike inspection (UI-only).
+    private static func historyContributors(from observation: SampleObservation) -> [HistoryContributor] {
+        let active = observation.controlledContributors
+            .filter { $0.contributor.cpu >= 5.0 }
+            .sorted { $0.contributor.cpu > $1.contributor.cpu }
+        let activeUser = active.filter { !$0.control.isSystem }
+        return (activeUser.isEmpty ? active : activeUser).prefix(3).map {
+            HistoryContributor(name: $0.contributor.name, cpu: $0.contributor.cpu)
+        }
     }
 }

@@ -1,6 +1,11 @@
 import SwiftUI
 import HeatWatchCore
 
+@MainActor
+private final class RangeBarLayoutState: ObservableObject {
+    @Published var hasLaidOut = false
+}
+
 /// Live progress bar on hero, or stepped threshold guide inside popovers.
 struct RangeBar: View {
     let scale: HeatScale
@@ -12,67 +17,65 @@ struct RangeBar: View {
     var marker = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var layout = RangeBarLayoutState()
+
+    private var spatialAnimation: Animation? {
+        (!reduceMotion && layout.hasLaidOut) ? Motion.meter : nil
+    }
+
+    private var toneAnimation: Animation? {
+        layout.hasLaidOut ? (reduceMotion ? Motion.reducedFade : Motion.hover) : nil
+    }
+
+    private var opacityAnimation: Animation? {
+        layout.hasLaidOut ? Motion.reducedFade : nil
+    }
 
     var body: some View {
-        if labeled {
-            segmentedGuide
-        } else {
-            progressMeter
+        Group {
+            if labeled {
+                segmentedGuide
+            } else {
+                progressMeter
+            }
+        }
+        .task { @MainActor in
+            await Task.yield()
+            layout.hasLaidOut = true
         }
     }
 
     private var progressMeter: some View {
-        GeometryReader { proxy in
-            let width = max(1, proxy.size.width)
-            let rawFraction = value.map(scale.fraction) ?? 0
-            let minFraction = min(1, thickness / width)
-            let fillScale = value == nil ? 0 : max(minFraction, rawFraction)
-            let markerX = min(width - Self.markerWidth,
-                              max(0, max(thickness, rawFraction * width) - Self.markerWidth / 2))
-            ZStack(alignment: .leading) {
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(Theme.track(scheme))
-                    Rectangle()
-                        .fill(value.map { Theme.toneFill(scale.band(for: $0).tone, scheme) } ?? Color.clear)
-                        .scaleEffect(x: fillScale, y: 1, anchor: .leading)
-                        .opacity(value == nil ? 0 : 1)
-                        .animation(reduceMotion ? Motion.reducedFade : Motion.meter, value: fillScale)
-                    if let gaps {
-                        ForEach(scale.bands.dropLast()) { band in
-                            Rectangle()
-                                .fill(gaps)
-                                .frame(width: Self.bandGap)
-                                .offset(x: scale.fraction(band.upper) * width - Self.bandGap / 2)
-                        }
-                    }
-                }
-                .frame(height: thickness)
-                .clipShape(Capsule())
-
-                if marker {
-                    Self.indicator
-                        .offset(x: markerX)
-                        .opacity(value == nil ? 0 : 1)
-                        .animation(reduceMotion ? Motion.reducedFade : Motion.meter, value: markerX)
-                }
-            }
-            .frame(width: width, height: proxy.size.height, alignment: .leading)
-        }
+        MeterBar(
+            fraction: value.map(scale.fraction),
+            tint: Theme.toneFill(value.map { scale.band(for: $0).tone } ?? .low, scheme),
+            track: Theme.track(scheme),
+            thickness: thickness,
+            minimumFill: thickness,
+            gaps: gaps == nil ? [] : scale.bands.dropLast().map { scale.fraction($0.upper) },
+            gapColor: gaps ?? .clear,
+            marker: marker ? .init(ink: .primary, cutout: gaps ?? Theme.canvas(scheme)) : nil
+        )
         .frame(height: marker ? max(thickness, Self.markerSize) : thickness)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(value.map { "\(scale.band(for: $0).name) range" } ?? "Unavailable")
     }
 
-    static let markerWidth: CGFloat = 3
-    static let markerSize: CGFloat = 14
+    private static let markerWidth = MeterBar.markerWidth
+    private static let markerSize = MeterBar.markerSize
 
-    static var indicator: some View {
-        Capsule()
-            .fill(Color.primary)
-            .frame(width: markerWidth, height: markerSize)
+    private func indicator(cutout: Color) -> some View {
+        ZStack {
+            Capsule()
+                .fill(cutout)
+                .frame(width: Self.markerWidth + 3, height: Self.markerSize + 2)
+            Capsule()
+                .fill(Color.primary)
+                .frame(width: Self.markerWidth, height: Self.markerSize)
+        }
+        .frame(width: Self.markerWidth, height: Self.markerSize)
     }
-    private static let bandGap: CGFloat = 2
+    private static let bandGap = MeterBar.gapWidth
 
     private var segmentedGuide: some View {
         GeometryReader { proxy in
@@ -80,23 +83,29 @@ struct RangeBar: View {
             let gap = Self.bandGap
             let usable = max(0, width - gap * CGFloat(scale.bands.count - 1))
             let span = max(1, scale.maximum - scale.minimum)
+            let activeBandID = value.map { scale.band(for: $0).id }
+            let markerX = value.map {
+                min(width - Self.markerWidth,
+                    max(0, scale.fraction($0) * width - Self.markerWidth / 2))
+            } ?? 0
             VStack(alignment: .leading, spacing: 5) {
                 ZStack(alignment: .leading) {
                     HStack(spacing: gap) {
                         ForEach(scale.bands) { band in
-                            let isActive = value.map { scale.band(for: $0).id == band.id } == true
+                            let isActive = activeBandID == band.id
                             Rectangle()
                                 .fill(isActive ? band.swatch(scheme) : Theme.track(scheme))
+                                .animation(toneAnimation, value: activeBandID)
                                 .frame(width: usable * (band.upper - band.lower) / span)
                         }
                     }
                     .frame(height: thickness)
                     .clipShape(Capsule())
-                    if let value {
-                        Self.indicator
-                            .offset(x: min(width - Self.markerWidth,
-                                           max(0, scale.fraction(value) * width - Self.markerWidth / 2)))
-                    }
+                    indicator(cutout: Theme.raised(scheme))
+                        .offset(x: markerX)
+                        .animation(spatialAnimation, value: markerX)
+                        .opacity(value == nil ? 0 : 1)
+                        .animation(opacityAnimation, value: value == nil)
                 }
                 .frame(height: max(thickness, Self.markerSize))
                 HStack(spacing: gap) {
@@ -105,8 +114,9 @@ struct RangeBar: View {
                             .font(TypeRamp.caption.weight(.medium))
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
-                            .foregroundStyle(value.map { scale.band(for: $0).id == band.id } == true
+                            .foregroundStyle(activeBandID == band.id
                                              ? Color.primary : Theme.mutedText(scheme))
+                            .animation(toneAnimation, value: activeBandID)
                             .frame(width: usable * (band.upper - band.lower) / span)
                     }
                 }

@@ -1,6 +1,5 @@
 import AppKit
 import Combine
-import QuartzCore
 import SwiftUI
 import Charts
 import HeatWatchCore
@@ -30,14 +29,20 @@ final class Monitor: ObservableObject {
     @Published var history: [HistoryPoint] = []
     @Published var copyState = CopyState.idle
     @Published private(set) var panelVisible = false
+    @Published private(set) var throttledPIDs: Set<Int32> = []
+    /// Session-only record of automatic guard actions. Never exported.
+    @Published private(set) var guardLog = GuardActivityLog()
 
     let preferences: Preferences
+    let controller: ProcessController
+    private let agentGuard: AgentGuard
     private let worker: SamplingWorker
     private let notifications: NotificationAdapter
     private var core = MonitorCore()
     private var timer: Timer?
     private var currentInterval: TimeInterval = 0
     private let copyResetTimer = HoldTimer()
+    private var copyHovered = false
     private var thermalObserver: NSObjectProtocol?
     private var cancellables: Set<AnyCancellable> = []
     private var started = false
@@ -46,10 +51,13 @@ final class Monitor: ObservableObject {
 
     init(
         preferences: Preferences = .shared,
+        controller: ProcessController = ProcessController(),
         worker: SamplingWorker = SamplingWorker(),
         notifications: NotificationAdapter = NotificationAdapter()
     ) {
         self.preferences = preferences
+        self.controller = controller
+        agentGuard = AgentGuard(controller: controller)
         self.worker = worker
         self.notifications = notifications
     }
@@ -60,9 +68,21 @@ final class Monitor: ObservableObject {
         preferences.onAlertsEnabled = { [weak notifications] in
             notifications?.requestPermissionIfNeeded()
         }
+        notifications.configureIfNeeded()
+        notifications.onAction = { [weak self] request in
+            self?.handleNotificationAction(request)
+        }
         preferences.$samplingProfile
             .dropFirst()
             .sink { [weak self] _ in self?.rescheduleTimerIfNeeded() }
+            .store(in: &cancellables)
+        preferences.$autoThrottleHotAgents
+            .dropFirst()
+            .sink { [weak self] enabled in
+                guard let self, !enabled else { return }
+                // The next sample lifts the automatic throttles and records it once.
+                self.refresh()
+            }
             .store(in: &cancellables)
 
         refresh()
@@ -93,6 +113,83 @@ final class Monitor: ObservableObject {
         }
     }
 
+    /// Stops sampling, then lifts automatic throttles. The app must wait for this before it quits.
+    func shutdown() async {
+        stop()
+        await agentGuard.shutdown()
+    }
+
+    func syncThrottledPIDs() async {
+        let live = await controller.throttledPIDs()
+        if throttledPIDs != live {
+            throttledPIDs = live
+        }
+    }
+
+    func refreshAndSyncThrottle() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.syncThrottledPIDs()
+            self.refresh()
+        }
+    }
+
+    private func handleNotificationAction(_ request: NotificationActionRequest) {
+        let target = ProcessTarget(pid: request.pid, birth: request.birth)
+        Task { @MainActor [weak self, controller] in
+            guard let self else { return }
+            let report: ActionReport
+            switch request.kind {
+            case .throttle:
+                let outcome = await controller.throttleTree(ProcessScope(root: target))
+                report = .adjusted(.throttle, name: request.name, outcome: outcome)
+            case .pause:
+                report = .adjusted(.pause, name: request.name, outcome: await controller.pauseTree(root: target))
+            case .stop:
+                report = .ended(.stop, name: request.name, outcome: await controller.stopProcessTree(root: target))
+            }
+            // The panel can be closed, so a failure needs its own notification.
+            if let message = report.message, report.offer == .forceStop || report.tone == .warning {
+                self.notifications.deliver([
+                    ThermalAlert(category: "action_failed_\(request.pid)", title: "HeatWatch action failed", body: message)
+                ])
+            }
+            await self.syncThrottledPIDs()
+            self.refresh()
+        }
+    }
+
+    private func runGuard(on observation: SampleObservation) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let alerts = await self.agentGuard.respond(to: observation, settings: self.preferences.agentGuardSettings)
+            if self.preferences.alertsEnabled { self.notifications.deliver(alerts) }
+            await self.publishGuardState()
+        }
+    }
+
+    private func publishGuardState() async {
+        if guardLog != agentGuard.log { guardLog = agentGuard.log }
+        await syncThrottledPIDs()
+    }
+
+    /// Reverses one logged automatic action.
+    func undoGuardEvent(id: Int) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.agentGuard.undo(eventID: id)
+            await self.publishGuardState()
+            self.refresh()
+        }
+    }
+
+    /// Exempts the event's target name from future automatic actions, then undoes the event.
+    func exemptAndUndoGuardEvent(id: Int) {
+        guard let event = guardLog.events.first(where: { $0.id == id }), event.kind != .restored else { return }
+        preferences.guardExemptNames.insert(event.target)
+        undoGuardEvent(id: id)
+    }
+
     func setPanelVisible(_ visible: Bool) {
         guard panelVisible != visible else { return }
         panelVisible = visible
@@ -106,8 +203,22 @@ final class Monitor: ObservableObject {
             rescheduleTimerIfNeeded()
             refresh()
         } else {
+            if copyHovered {
+                copyHovered = false
+                copyResetTimer.release(.hover)
+            }
             copyResetTimer.hold(.panelHidden)
             rescheduleTimerIfNeeded()
+        }
+    }
+
+    func setCopyHovered(_ hovered: Bool) {
+        guard copyHovered != hovered else { return }
+        copyHovered = hovered
+        if hovered {
+            copyResetTimer.hold(.hover)
+        } else {
+            copyResetTimer.release(.hover)
         }
     }
 
@@ -137,6 +248,8 @@ final class Monitor: ObservableObject {
             )
             if completion.accepted {
                 self.notifications.deliver(completion.alerts)
+                self.runGuard(on: result)
+                await self.syncThrottledPIDs()
                 if completion.shouldPublishUI {
                     self.observation = result
                     self.history = self.core.latestHistory
@@ -160,6 +273,7 @@ final class Monitor: ObservableObject {
 
     @objc private func woke() {
         core.handleDidWake()
+        agentGuard.handleWake()
         observation = nil
         history.removeAll()
         onUpdate?(nil)
@@ -185,7 +299,9 @@ final class Monitor: ObservableObject {
             copyState = NSPasteboard.general.setString(String(decoding: data, as: UTF8.self), forType: .string)
                 ? .copied : .failed
         } catch { copyState = .failed }
-        let holds: Set<TimerHold> = panelVisible ? [] : [.panelHidden]
+        var holds: Set<TimerHold> = []
+        if !panelVisible { holds.insert(.panelHidden) }
+        if copyHovered { holds.insert(.hover) }
         copyResetTimer.start(durationSeconds: 1.8, initialHolds: holds) { [weak self] in
             self?.copyState = .idle
         }
@@ -193,29 +309,57 @@ final class Monitor: ObservableObject {
 }
 
 @MainActor
+final class PanelShortcutsBridge: ObservableObject {
+    @Published var copyShortcutPressed = false
+    @Published var refreshPulseToken = 0
+    var dismissTransientInteraction: (() -> Bool)?
+    var shouldSuppressAutoDismiss: (() -> Bool)?
+    var onToggleSettingsShortcut: (() -> Void)?
+    private var copyPulseTask: Task<Void, Never>?
+
+    func pulseCopyShortcut() {
+        copyPulseTask?.cancel()
+        copyShortcutPressed = true
+        copyPulseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            if !Task.isCancelled { self?.copyShortcutPressed = false }
+        }
+    }
+
+    func triggerRefreshFeedback() {
+        refreshPulseToken &+= 1
+    }
+}
+
+private struct PanelRootView: View {
+    let monitor: Monitor
+    let viewState: DashboardState
+    let preferences: Preferences
+    let presentation: PanelPresentation
+    let popovers: PopoverCoordinator
+    let shortcutsBridge: PanelShortcutsBridge
+
+    var body: some View {
+        Dashboard(
+            monitor: monitor,
+            viewState: viewState,
+            preferences: preferences,
+            presentation: presentation,
+            popovers: popovers,
+            shortcutsBridge: shortcutsBridge
+        )
+    }
+}
+
+@MainActor
 private final class StatusPanel: NSPanel {
     var onDismiss: (() -> Void)?
-    var onCommandShortcut: ((String) -> Bool)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
     override func cancelOperation(_ sender: Any?) {
-        if let topPopover = childWindows?.last(where: { $0.isVisible }) {
-            topPopover.performClose(nil)
-            return
-        }
         onDismiss?()
-    }
-
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard !event.isARepeat,
-              event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-              let chars = event.charactersIgnoringModifiers?.lowercased(),
-              let handled = onCommandShortcut?(chars), handled else {
-            return super.performKeyEquivalent(with: event)
-        }
-        return true
     }
 }
 
@@ -233,13 +377,20 @@ private final class PanelHostingController<Content: View>: NSHostingController<C
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var panel: StatusPanel!
-    private var hosting: PanelHostingController<Dashboard>!
+    private var hosting: PanelHostingController<PanelRootView>!
     private var globalClickMonitor: Any?
+    private var localKeyMonitor: Any?
     private let preferences = Preferences.shared
     private let presentation = PanelPresentation()
     private let dashboardState = DashboardState()
+    private let popovers = PopoverCoordinator()
+    private let shortcutsBridge = PanelShortcutsBridge()
     private lazy var monitor = Monitor(preferences: preferences)
     private var lastRenderedSnapshot: Snapshot?
+    private var lastStatusSymbolName: String?
+    private var lastStatusTintKind: Int = -1
+    private var lastStatusTitle: String?
+    private var lastStatusToolTip: String?
     private var panelVisibleTarget = false
     private var transitionGeneration = 0
     private var cancellables: Set<AnyCancellable> = []
@@ -253,15 +404,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
             button.title = " —°"
             button.target = self
-            button.action = #selector(togglePanel)
+            button.action = #selector(handleStatusBarClick(_:))
+            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
         }
 
         presentation.isOpen = false
-        hosting = PanelHostingController(rootView: Dashboard(
+        hosting = PanelHostingController(rootView: PanelRootView(
             monitor: monitor,
             viewState: dashboardState,
             preferences: preferences,
-            presentation: presentation
+            presentation: presentation,
+            popovers: popovers,
+            shortcutsBridge: shortcutsBridge
         ))
         hosting.sizingOptions = .preferredContentSize
         panel = StatusPanel(
@@ -271,38 +425,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             defer: false
         )
         panel.isFloatingPanel = true
+        panel.acceptsMouseMovedEvents = true
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.contentViewController = hosting
-        panel.onDismiss = { [weak self] in self?.hidePanel() }
-        panel.onCommandShortcut = { [weak self] key in
-            guard let self else { return false }
-            switch key {
-            case "1":
-                self.dashboardState.selectModeFromKeyboard(.apps)
-                return true
-            case "2":
-                self.dashboardState.selectModeFromKeyboard(.trees)
-                return true
-            case "3":
-                self.dashboardState.selectModeFromKeyboard(.processes)
-                return true
-            case ",":
-                self.dashboardState.toggleSettingsFromKeyboard()
-                return true
-            case "c":
-                self.monitor.copyReadings(format: .compact)
-                return true
-            case "r":
-                self.monitor.refresh()
-                return true
-            default:
-                return false
-            }
-        }
+        panel.onDismiss = { [weak self] in self?.dismissTopLayer() }
 
         hosting.onSizeChange = { [weak self] size in
             guard let self, let panel = self.panel, self.panelVisibleTarget, panel.isVisible,
@@ -321,6 +451,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self,
             selector: #selector(appDidResignActive),
             name: NSApplication.didResignActiveNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(hidePopoverArrow),
+            name: NSPopover.willShowNotification,
             object: nil
         )
 
@@ -347,8 +483,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        Task { @MainActor [monitor] in
+            await monitor.shutdown()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         removeGlobalClickMonitor()
+        removeLocalKeyMonitor()
         monitor.stop()
     }
 
@@ -357,38 +502,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let unit = preferences.temperatureUnit
         guard let snapshot else {
             updateStatusSymbol(nil)
-            button.title = preferences.menuBarStyle == .iconOnly ? "" : " —\(unit.label)"
-            button.toolTip = "HeatWatch · reading sensors"
+            let title = preferences.menuBarStyle == .iconOnly ? "" : " —\(unit.label)"
+            let tip = "HeatWatch · reading sensors"
+            if lastStatusTitle != title {
+                lastStatusTitle = title
+                button.title = title
+            }
+            if lastStatusToolTip != tip {
+                lastStatusToolTip = tip
+                button.toolTip = tip
+            }
             return
         }
         let status = ThermalAssessment.status(for: snapshot)
         updateStatusSymbol(status)
         let tempFull = snapshot.cpuTemperature.map { unit.format($0, decimals: 0, includeUnit: true) } ?? "—\(unit.label)"
         let tempCompact = snapshot.cpuTemperature.map { unit.format($0, decimals: 0, includeUnit: false) } ?? "—°"
+        let title: String
         switch preferences.menuBarStyle {
         case .full:
-            button.title = " \(tempFull) · \(status.rawValue)"
+            title = " \(tempFull) · \(status.rawValue)"
         case .compact:
-            button.title = " \(tempCompact)"
+            title = " \(tempCompact)"
         case .iconOnly:
-            button.title = ""
+            title = ""
+        }
+        if lastStatusTitle != title {
+            lastStatusTitle = title
+            button.title = title
         }
         var tip = "CPU average \(tempFull) · \(status.rawValue) · \(snapshot.chip)"
         if let watts = snapshot.systemPowerWatts {
             tip += String(format: " · %.1f W", watts)
         }
         tip += "\n\(status.guidance)"
-        button.toolTip = tip
+        if lastStatusToolTip != tip {
+            lastStatusToolTip = tip
+            button.toolTip = tip
+        }
     }
 
     private func updateStatusSymbol(_ status: HeatStatus?) {
         guard let button = statusItem.button else { return }
-        button.image = NSImage(systemSymbolName: status?.symbol ?? "thermometer.medium",
-                               accessibilityDescription: "HeatWatch")
+        let symbolName = status?.symbol ?? "thermometer.medium"
+        if lastStatusSymbolName != symbolName {
+            lastStatusSymbolName = symbolName
+            button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "HeatWatch")
+        }
+        let tintKind: Int
         switch status {
-        case .warning: button.contentTintColor = .systemOrange
-        case .critical: button.contentTintColor = .systemRed
-        default: button.contentTintColor = nil
+        case .warning: tintKind = 1
+        case .critical: tintKind = 2
+        default: tintKind = 0
+        }
+        if lastStatusTintKind != tintKind {
+            lastStatusTintKind = tintKind
+            switch tintKind {
+            case 1: button.contentTintColor = .systemOrange
+            case 2: button.contentTintColor = .systemRed
+            default: button.contentTintColor = nil
+            }
         }
     }
 
@@ -404,6 +577,129 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSEvent.removeMonitor(monitor)
             globalClickMonitor = nil
         }
+    }
+
+    private func installLocalKeyMonitor() {
+        guard localKeyMonitor == nil else { return }
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            let consumed = MainActor.assumeIsolated {
+                self.handleLocalKeyDown(event)
+            }
+            return consumed ? nil : event
+        }
+    }
+
+    private func removeLocalKeyMonitor() {
+        if let monitor = localKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            localKeyMonitor = nil
+        }
+    }
+
+    private func handleLocalKeyDown(_ event: NSEvent) -> Bool {
+        guard panelVisibleTarget,
+              NSApp.modalWindow == nil,
+              RunLoop.current.currentMode != .eventTracking else {
+            return false
+        }
+        guard !event.isARepeat else { return false }
+
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+        if event.keyCode == 53 && flags.isEmpty {
+            dismissTopLayer()
+            return true
+        }
+
+        let chars = event.charactersIgnoringModifiers?.lowercased()
+        if flags == .command {
+            switch chars {
+            case "1":
+                dismissOpenPopovers()
+                dashboardState.selectModeFromKeyboard(.apps)
+                return true
+            case "2":
+                dismissOpenPopovers()
+                dashboardState.selectModeFromKeyboard(.trees)
+                return true
+            case "3":
+                dismissOpenPopovers()
+                dashboardState.selectModeFromKeyboard(.processes)
+                return true
+            case "4":
+                dismissOpenPopovers()
+                dashboardState.selectModeFromKeyboard(.agents)
+                return true
+            case ",":
+                if let handler = shortcutsBridge.onToggleSettingsShortcut {
+                    handler()
+                } else {
+                    popovers.toggle(.settings, fromKeyboard: true)
+                }
+                return true
+            case "c":
+                if let textView = NSApp.keyWindow?.firstResponder as? NSTextView,
+                   textView.selectedRange().length > 0 {
+                    return false
+                }
+                monitor.copyReadings(format: .compact)
+                shortcutsBridge.pulseCopyShortcut()
+                return true
+            case "r":
+                monitor.refresh()
+                shortcutsBridge.triggerRefreshFeedback()
+                return true
+            case "w":
+                dismissTopLayer()
+                return true
+            case "q":
+                NSApplication.shared.terminate(nil)
+                return true
+            default:
+                return false
+            }
+        }
+
+        if flags == [.command, .shift], chars == "c" {
+            monitor.copyReadings(format: .redacted)
+            shortcutsBridge.pulseCopyShortcut()
+            return true
+        }
+
+        return false
+    }
+
+    /// SwiftUI and AppKit have no public option to hide the arrow.
+    /// If macOS removes this private property, the arrow returns and the popover still works.
+    @objc private func hidePopoverArrow(_ notification: Notification) {
+        guard let popover = notification.object as? NSPopover,
+              popover.responds(to: NSSelectorFromString("setShouldHideAnchor:")) else { return }
+        popover.setValue(true, forKey: "shouldHideAnchor")
+    }
+
+    private func dismissOpenPopovers() {
+        popovers.dismissAll()
+        for child in panel.childWindows ?? [] where child.isVisible {
+            child.performClose(nil)
+        }
+    }
+
+    private func dismissTopLayer() {
+        if popovers.isAnyOpen {
+            popovers.dismissAll()
+            panel.makeKey()
+            return
+        }
+        if let topPopover = panel.childWindows?.last(where: { $0.isVisible }) {
+            topPopover.performClose(nil)
+            panel.makeKey()
+            return
+        }
+        if shortcutsBridge.dismissTransientInteraction?() == true {
+            return
+        }
+        hidePanel()
     }
 
     @objc private func appDidResignActive() {
@@ -425,6 +721,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func dismissIfOutside() {
         guard panelVisibleTarget, NSApp.modalWindow == nil else { return }
+        if shortcutsBridge.shouldSuppressAutoDismiss?() == true { return }
         hidePanel()
     }
 
@@ -434,23 +731,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         transitionGeneration += 1
         let expectedGen = transitionGeneration
         removeGlobalClickMonitor()
+        removeLocalKeyMonitor()
+        statusItem.button?.highlight(false)
+        panel.ignoresMouseEvents = true
+        dismissOpenPopovers()
 
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         presentation.isOpen = false
-
-        if !reduceMotion {
-            let retractFrame = NSRect(
-                x: panel.frame.minX,
-                y: panel.frame.minY + 4,
-                width: panel.frame.width,
-                height: panel.frame.height
-            )
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.14
-                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.32, 0.72, 0, 1)
-                panel.animator().setFrame(retractFrame, display: false)
-            }
-        }
 
         let delay = reduceMotion ? 0.14 : 0.15
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -479,7 +766,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if screen != .zero {
             x = max(screen.minX + 8, min(x, screen.maxX - width - 8))
         }
-        let targetY = round(buttonRect.minY - height - 6)
+        var targetY = round(buttonRect.minY - height - 6)
+        if screen != .zero {
+            targetY = max(screen.minY + 8, targetY)
+        }
         let targetFrame = NSRect(x: x, y: targetY, width: width, height: height)
 
         let anchorX = min(0.92, max(0.08, (buttonRect.midX - x) / width))
@@ -488,13 +778,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if !wasAlreadyVisible {
             presentation.isOpen = false
-            let startFrame = reduceMotion
-                ? targetFrame
-                : NSRect(x: x, y: targetY + 5, width: width, height: height)
-            panel.setFrame(startFrame, display: true)
         }
+        panel.ignoresMouseEvents = false
+        panel.setFrame(targetFrame, display: true)
 
         installGlobalClickMonitor()
+        installLocalKeyMonitor()
         NSApp.activate()
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(nil)
@@ -502,23 +791,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.transitionGeneration == expectedGen, self.panelVisibleTarget else { return }
             self.presentation.isOpen = true
-            if !reduceMotion {
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.21
-                    context.timingFunction = CAMediaTimingFunction(controlPoints: 0.165, 0.84, 0.44, 1)
-                    self.panel.animator().setFrame(targetFrame, display: true)
-                } completionHandler: { [weak self] in
-                    Task { @MainActor in
-                        guard let self, self.transitionGeneration == expectedGen, self.panelVisibleTarget else { return }
-                        self.panel.invalidateShadow()
-                    }
-                }
-            } else {
-                self.panel.setFrame(targetFrame, display: true)
-                self.panel.invalidateShadow()
-            }
+            self.statusItem.button?.highlight(true)
+            self.panel.invalidateShadow()
             self.panel.makeFirstResponder(nil)
+            if !reduceMotion {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
+                    guard let self, self.transitionGeneration == expectedGen, self.panelVisibleTarget else { return }
+                    self.panel.invalidateShadow()
+                }
+            }
         }
+    }
+
+    @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let isRightClick = event?.type == .rightMouseDown
+            || (event?.type == .leftMouseDown && event?.modifierFlags.contains(.control) == true)
+        if isRightClick {
+            showStatusBarContextMenu()
+            return
+        }
+        togglePanel()
+    }
+
+    private func showStatusBarContextMenu() {
+        if panelVisibleTarget {
+            hidePanel()
+        }
+        let menu = NSMenu()
+        let copyItem = NSMenuItem(title: "Copy compact JSON", action: #selector(menuCopyCompact), keyEquivalent: "")
+        copyItem.target = self
+        copyItem.isEnabled = monitor.observation != nil
+        menu.addItem(copyItem)
+
+        let refreshItem = NSMenuItem(title: "Refresh now", action: #selector(menuRefreshNow), keyEquivalent: "")
+        refreshItem.target = self
+        menu.addItem(refreshItem)
+
+        menu.addItem(.separator())
+
+        let prefsItem = NSMenuItem(title: "Settings…", action: #selector(menuOpenPreferences), keyEquivalent: "")
+        prefsItem.target = self
+        menu.addItem(prefsItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "Quit HeatWatch", action: #selector(menuQuitApp), keyEquivalent: "")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    @objc private func menuCopyCompact() {
+        monitor.copyReadings(format: .compact)
+    }
+
+    @objc private func menuRefreshNow() {
+        monitor.refresh()
+    }
+
+    @objc private func menuOpenPreferences() {
+        if !panelVisibleTarget {
+            showPanel()
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.panelVisibleTarget else { return }
+            if !self.popovers.isPresented(.settings) {
+                if let handler = self.shortcutsBridge.onToggleSettingsShortcut {
+                    handler()
+                } else {
+                    self.popovers.open(.settings, fromKeyboard: false)
+                }
+            }
+        }
+    }
+
+    @objc private func menuQuitApp() {
+        NSApplication.shared.terminate(nil)
     }
 
     @objc private func togglePanel() {

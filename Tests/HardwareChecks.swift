@@ -48,6 +48,79 @@ enum HardwareChecks {
         precondition(hw_decode_smc(fourcc("xxxx"), [0, 0, 0, 0], 4).isNaN)
         precondition(hw_decode_smc(fourcc("ui8 "), [1], 0).isNaN)
 
-        print("Passed C SMC decoder checks across all supported formats.")
+        // Clock table entries hold (frequency, voltage) as little-endian pairs, in kHz or Hz.
+        func clockEntry(_ raw: UInt32) -> [UInt8] {
+            withUnsafeBytes(of: raw.littleEndian) { Array($0) } + [0, 0, 0, 0]
+        }
+        let clockTable = clockEntry(912_000) + clockEntry(4_464_000) + clockEntry(3_204_000_000) + clockEntry(0)
+        precondition(hw_decode_clock_mhz(clockTable, clockTable.count, 0) == 912)
+        precondition(hw_decode_clock_mhz(clockTable, clockTable.count, 1) == 4_464)
+        precondition(hw_decode_clock_mhz(clockTable, clockTable.count, 2) == 3_204)
+        precondition(hw_decode_clock_mhz(clockTable, clockTable.count, 3).isNaN)
+        precondition(hw_decode_clock_mhz(clockTable, clockTable.count, 4).isNaN)
+        precondition(hw_decode_clock_mhz(clockTable, clockTable.count, -1).isNaN)
+        precondition(hw_clock_mhz(nil).isNaN)
+
+        // Verified E-core / Darwin background throttle primitive
+        precondition(hw_set_background_verified(0, 1, 1) == 0, "PID 0 must be rejected")
+        precondition(hw_set_background_verified(1, 1, 1) == 0, "PID 1 must be rejected")
+        precondition(hw_set_background_verified(ProcessInfo.processInfo.processIdentifier, 1, 1) == 0, "Self PID must be rejected")
+
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleeper.arguments = ["10"]
+        do {
+            try sleeper.run()
+            defer {
+                if sleeper.isRunning { sleeper.terminate() }
+                sleeper.waitUntilExit()
+            }
+            let pid = sleeper.processIdentifier
+            var nodesPtr: UnsafeMutablePointer<HWProcessNode>?
+            let nodeCount = hw_user_process_tree(&nodesPtr)
+            precondition(nodeCount > 0 && nodesPtr != nil, "hw_user_process_tree must enumerate child")
+            var birth: UInt64 = 0
+            if let ptr = nodesPtr {
+                defer { hw_free_tree(ptr) }
+                for i in 0..<Int(nodeCount) where ptr[i].pid == pid {
+                    birth = ptr[i].birth
+                    break
+                }
+            }
+            precondition(birth != 0, "Child birth timestamp must be populated")
+            precondition(hw_set_background_verified(pid, birth ^ 1, 1) == 0, "Wrong birth must be rejected")
+            precondition(hw_set_background_verified(pid, birth, 1) == 1, "Setting background throttle on child must succeed")
+            precondition(hw_set_background_verified(pid, birth, 0) == 1, "Clearing background throttle on child must succeed")
+        } catch {
+            preconditionFailure("Failed to launch test sleep process: \(error)")
+        }
+
+        // Bounded posix_spawn /bin/ps fallback check (numeric counters + lstart only, no NSTask regression)
+        var psTimesMS: [Double] = []
+        for _ in 0..<5 {
+            let t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            var psPtr: UnsafeMutablePointer<CChar>?
+            let psLen = hw_read_ps_fallback(&psPtr)
+            let t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            precondition(psLen > 0 && psPtr != nil, "hw_read_ps_fallback must return ps output")
+            if let ptr = psPtr {
+                defer { hw_free_buffer(ptr) }
+                let text = ptr.withMemoryRebound(to: UInt8.self, capacity: Int(psLen)) { bytes in
+                    String(decoding: UnsafeBufferPointer(start: bytes, count: Int(psLen)), as: UTF8.self)
+                }
+                let lines = text.split(separator: "\n")
+                precondition(lines.count >= 5, "hw_read_ps_fallback must enumerate live processes")
+                for line in lines.prefix(10) {
+                    let fields = line.split(whereSeparator: \.isWhitespace)
+                    precondition(fields.count == 7 && Int32(fields[0]) != nil, "ps fallback must emit strictly 7 numeric/lstart columns")
+                }
+            }
+            psTimesMS.append(Double(t1 - t0) / 1_000_000.0)
+        }
+        psTimesMS.sort()
+        let psMedianMS = psTimesMS[psTimesMS.count / 2]
+        precondition(psMedianMS < 50.0, "hw_read_ps_fallback median (\(psMedianMS)ms) regressed above 50ms budget")
+
+        print("Passed C SMC decoder, verified E-core throttle, and bounded ps fallback checks.")
     }
 }

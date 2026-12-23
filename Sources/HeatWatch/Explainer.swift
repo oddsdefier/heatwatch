@@ -5,6 +5,14 @@ import HeatWatchCore
 enum LegendTone {
     case emerald, amber, coral, crimson, sky, lowBar, neutral
 
+    static func memoryAlert(_ pressure: MemoryPressure) -> LegendTone? {
+        switch pressure {
+        case .warning: return .amber
+        case .critical: return .crimson
+        case .normal, .unavailable: return nil
+        }
+    }
+
     func color(_ scheme: ColorScheme) -> Color {
         switch self {
         case .emerald: return Theme.emerald(scheme)
@@ -16,6 +24,26 @@ enum LegendTone {
         case .neutral: return Theme.neutralBar(scheme)
         }
     }
+
+    /// The brighter color that bars and lines use, so a legend mark matches the panel.
+    func markColor(_ scheme: ColorScheme) -> Color {
+        switch self {
+        case .amber: return Theme.amberFill(scheme)
+        case .coral: return Theme.coralFill(scheme)
+        default: return color(scheme)
+        }
+    }
+
+    var hue: SignalHue? {
+        switch self {
+        case .emerald: return .emerald
+        case .amber: return .amber
+        case .coral: return .coral
+        case .crimson: return .crimson
+        case .sky: return .sky
+        case .lowBar, .neutral: return nil
+        }
+    }
 }
 
 /// A legend mark that matches what the panel draws.
@@ -25,6 +53,8 @@ enum LegendKey {
     case dot(LegendTone)
     case line(LegendTone, dashed: Bool)
     case tick
+    /// Tinted icon tag, as drawn on the chart and in the header chips.
+    case icon(String, LegendTone)
 }
 
 struct LiveMetric: Identifiable {
@@ -54,6 +84,9 @@ struct Explanation {
     var value: Double?
     var sensors: [SensorReading] = []
     var temperatureUnit: TemperatureUnit = .celsius
+    var memory: MemoryDetail?
+    /// Shows the legend up front instead of inside Details.
+    var legendUpFront = false
 }
 
 enum Explain {
@@ -66,42 +99,49 @@ enum Explain {
         }
     }
 
-    private static func memoryTone(_ pressure: MemoryPressure) -> LegendTone? {
-        switch pressure {
-        case .warning: return .amber
-        case .critical: return .crimson
-        case .normal, .unavailable: return nil
-        }
-    }
-
     static func state(_ snapshot: Snapshot) -> Explanation {
         var metrics: [LiveMetric] = [
             LiveMetric(label: "Thermal", value: snapshot.thermalState.rawValue, tone: thermalTone(snapshot.thermalState)),
-            LiveMetric(label: "Memory", value: snapshot.memoryPressure.rawValue, tone: memoryTone(snapshot.memoryPressure))
+            LiveMetric(label: "Memory", value: snapshot.memoryPressure.rawValue, tone: LegendTone.memoryAlert(snapshot.memoryPressure))
         ]
         if let watts = snapshot.systemPowerWatts {
             metrics.append(LiveMetric(label: "Power", value: String(format: "%.1f W", watts), tone: nil))
         }
         let current = snapshot.thermalState
         let states: [StateRow] = [
-            StateRow(name: "Normal", detail: "No thermal throttling.", tone: .emerald, isCurrent: current == .normal),
-            StateRow(name: "Warm", detail: "Fans spin faster; light throttling possible.", tone: .amber, isCurrent: current == .warm),
-            StateRow(name: "High", detail: "Clocks scale back; heavy tasks slow down.", tone: .coral, isCurrent: current == .high),
-            StateRow(name: "Critical", detail: "Severe throttling; pause heavy work to cool.", tone: .crimson, isCurrent: current == .critical)
+            StateRow(name: "Normal", detail: "No throttling.", tone: .emerald, isCurrent: current == .normal),
+            StateRow(name: "Warm", detail: "Light throttling possible.", tone: .amber, isCurrent: current == .warm),
+            StateRow(name: "High", detail: "Heavy tasks slow down.", tone: .coral, isCurrent: current == .high),
+            StateRow(name: "Critical", detail: "Severe throttling.", tone: .crimson, isCurrent: current == .critical)
         ]
         let status = ThermalAssessment.status(for: snapshot)
+        let body: String = {
+            switch current {
+            case .normal: return "macOS is not throttling the chip."
+            case .warm: return "macOS may slow the chip a little."
+            case .high: return "macOS is slowing the chip to cool it."
+            case .critical: return "macOS is slowing the chip hard."
+            case .unknown: return "macOS heat pressure is unavailable."
+            }
+        }()
         return Explanation(
             title: "System pressure",
-            body: "Reported by macOS. Elevated thermal pressure overrides temperature bands.",
+            body: body,
             metrics: metrics,
             states: states,
             note: status.guidance
         )
     }
 
-    static func freshness(age: Int) -> Explanation {
+    /// Clock time of a sample, so every reading can say when it was taken.
+    static func sampleTime(_ date: Date) -> String {
+        date.formatted(date: .omitted, time: .standard)
+    }
+
+    static func freshness(age: Int, sampleDate: Date) -> Explanation {
         Explanation(title: "Stale reading",
-                    body: "Last updated \(age)s ago. Normally refreshes every 5–10s.")
+                    body: "No new reading for \(age)s. Right-click the menu-bar icon and choose Refresh now.",
+                    metrics: [LiveMetric(label: "Sampled", value: sampleTime(sampleDate), tone: .amber)])
     }
 
     static func cpu(_ snapshot: Snapshot, unit: TemperatureUnit) -> Explanation {
@@ -114,7 +154,8 @@ enum Explain {
                 note += " · \(snapshot.cpuCores) cores"
             }
         }
-        return Explanation(title: "CPU", body: "Mean of available curated CPU core sensors.",
+        return Explanation(title: "CPU temperature", body: "Average of the CPU core sensors.",
+                           metrics: [LiveMetric(label: "Sampled", value: sampleTime(snapshot.date), tone: nil)],
                            note: note, scale: .cpu, value: snapshot.cpuTemperature,
                            sensors: cpuSensors, temperatureUnit: unit)
     }
@@ -135,27 +176,43 @@ enum Explain {
                 LiveMetric(label: "Reading", value: unit.format(hottest.value, decimals: 1, includeUnit: true), tone: tone)
             ]
         }
+        metrics.append(LiveMetric(label: "Sampled", value: sampleTime(snapshot.date), tone: nil))
         return Explanation(
-            title: "Peak core",
-            body: "Hottest individual CPU die sensor right now.",
+            title: "Hottest core",
+            body: "The hottest CPU sensor now, not a session high.",
             metrics: metrics,
-            note: hottest.map { "SMC sensor key: \($0.key)" }
+            note: hottest.map { "Sensor key \($0.key)" }
         )
     }
 
     static func trend(minutes: Int, slope: Double?, unit: TemperatureUnit) -> Explanation {
-        let slopeNote = slope.map { "Recent 1-minute slope: \(unit.formatSlope($0))" }
+        let metrics = slope.map { [LiveMetric(label: "Change per minute", value: unit.formatSlope($0), tone: nil)] } ?? []
         return Explanation(title: "Last \(minutes) minutes",
-                           body: "In-memory temperature history. The vertical scale adapts to recent readings.",
+                           body: "Hover the chart to see past readings.",
+                           metrics: metrics,
                            legend: [(.line(.amber, dashed: false), "CPU average"),
-                                    (.line(.sky, dashed: true), "GPU average")],
-                           note: slopeNote)
+                                    (.line(.sky, dashed: true), "GPU average"),
+                                    (.icon("thermometer.medium", .coral), "Heat pressure raised"),
+                                    (.icon("memorychip", .amber), "Memory pressure raised")],
+                           legendUpFront: true)
     }
 
     static func gpu(_ snapshot: Snapshot, unit: TemperatureUnit) -> Explanation {
         let gpuSensors = snapshot.sensors.filter { $0.group == "GPU" }
-        return Explanation(title: "GPU", body: "Mean GPU sensor temperature.",
-                           note: snapshot.gpuUsage.map { "Driver utilization \(Int($0.rounded()))%" },
+        var notes: [String] = []
+        if let usage = snapshot.gpuUsage {
+            notes.append("GPU load \(Int(usage.rounded()))%")
+        }
+        let topGPU = snapshot.contributors
+            .filter { $0.gpuPercent >= 1.0 }
+            .sorted { $0.gpuPercent > $1.gpuPercent }
+            .prefix(3)
+        if !topGPU.isEmpty {
+            let list = topGPU.map { "\($0.name) (\(Int($0.gpuPercent.rounded()))%)" }.joined(separator: ", ")
+            notes.append("Likely contributors: \(list)")
+        }
+        return Explanation(title: "GPU temperature", body: "Average of the GPU sensors.",
+                           note: notes.isEmpty ? nil : notes.joined(separator: " · "),
                            scale: .gpu, value: snapshot.gpuTemperature,
                            sensors: gpuSensors, temperatureUnit: unit)
     }
@@ -174,50 +231,142 @@ enum Explain {
 
     static func fan(value: Double?, minimum: Double?, maximum: Double?, count: Int?) -> Explanation {
         if count == 0 && value == nil {
-            return Explanation(title: "Fanless", body: "Cools passively through the enclosure.")
+            return Explanation(title: "Fanless", body: "This Mac cools without a fan.")
         }
         let boundsNote = minimum.flatMap { minimum in
             maximum.map { "Range \(Int(minimum.rounded()))–\(Int($0.rounded())) rpm" }
         }
         return Explanation(title: "Fan",
-                           body: "Controlled by macOS. HeatWatch only reads it.",
-                           note: value == 0 ? "Reports 0 RPM. macOS stops the fan during light use." : boundsNote,
+                           body: "macOS controls the fan.",
+                           note: value == 0 ? "0 rpm. macOS stops the fan in light use." : boundsNote,
                            scale: .fan(minimum: minimum, maximum: maximum),
                            value: value)
     }
 
     static func contributors(_ snapshot: Snapshot, normalized: Bool) -> Explanation {
-        let coreNote = normalized && snapshot.cpuCores > 0
-            ? "100% = full \(snapshot.cpuCores)-core chip"
-            : "One full core"
+        let coreNote: String
+        if normalized && snapshot.cpuCores > 0 {
+            coreNote = "All \(snapshot.cpuCores) cores busy"
+        } else if snapshot.cpuCores > 0 {
+            coreNote = "One core busy (max \(snapshot.cpuCores * 100)%)"
+        } else {
+            coreNote = "One core busy"
+        }
         return Explanation(title: "Likely contributors",
-                           body: "Apps groups bundle helpers. Trees attributes CLI subprocesses to their launching app. Procs shows individual PIDs.",
-                           legend: [(.swatch(.lowBar), "User app under 20%"),
-                                    (.swatch(.amber), "20–60%"),
-                                    (.swatch(.coral), "60% or more"),
+                           body: "Top CPU users. Likely heat sources, not proven causes.",
+                           legend: [(.text("Apps"), "Apps with their helpers"),
+                                    (.text("Trees"), "Tools under their launcher"),
+                                    (.text("Procs"), "Single processes"),
+                                    (.text("Agents"), "AI tools and local models"),
+                                    (.swatch(.amber), "20–60% CPU"),
+                                    (.swatch(.coral), "60% CPU or more"),
                                     (.swatch(.neutral), "macOS system"),
                                     (.text("100%"), coreNote)],
                            note: snapshot.explanation)
     }
 
     static let collecting = Explanation(title: "Collecting baseline",
-                                        body: "Needs about 15s of sustained CPU samples before naming likely contributors.")
+                                        body: "Likely contributors appear after about 15 seconds.")
 
     static let about = Explanation(
         title: "About HeatWatch",
-        body: "Native macOS monitor using system frameworks only. Reads chip sensors without root, never changes fans, and never inspects command lines.",
-        note: "Use the copy menu at the bottom-left to share compact AI, redacted, or full JSON."
+        body: "Reads chip sensors without admin rights. Never changes fans or reads command lines.",
+        note: "Copy exports a JSON reading. Its menu has redacted and full options."
     )
+}
+
+enum PopoverID: Hashable {
+    case cpu, peak, state, freshness, trend, gpu, battery, fan, contributors, collecting, about, settings, memory
+    case agentAdvisor(String)
+    case workload(String)
+}
+
+@MainActor
+final class PopoverCoordinator: ObservableObject {
+    static let skipRevealWindowSeconds: Double = 0.30
+
+    @Published var active: PopoverID? = nil
+    private(set) var openedFromKeyboard = false
+    private var lastClosedAt: Double = -.infinity
+    private var switchingDirect = false
+
+    var isAnyOpen: Bool { active != nil }
+
+    func isPresented(_ id: PopoverID) -> Bool {
+        active == id
+    }
+
+    var shouldSkipRevealAnimation: Bool {
+        openedFromKeyboard
+            || switchingDirect
+            || (MonotonicClock.nowSeconds() - lastClosedAt) < Self.skipRevealWindowSeconds
+    }
+
+    func binding(for id: PopoverID) -> Binding<Bool> {
+        Binding(
+            get: { self.active == id },
+            set: { isPresented in
+                if isPresented {
+                    self.open(id, fromKeyboard: false)
+                } else if self.active == id {
+                    self.closeCurrent()
+                }
+            }
+        )
+    }
+
+    func open(_ id: PopoverID, fromKeyboard: Bool = false) {
+        let wasOtherOpen = active != nil && active != id
+        switchingDirect = wasOtherOpen
+        openedFromKeyboard = fromKeyboard
+        if wasOtherOpen {
+            lastClosedAt = MonotonicClock.nowSeconds()
+        }
+        active = id
+    }
+
+    func toggle(_ id: PopoverID, fromKeyboard: Bool = false) {
+        if active == id {
+            closeCurrent()
+        } else {
+            open(id, fromKeyboard: fromKeyboard)
+        }
+    }
+
+    func dismissAll() {
+        guard active != nil else { return }
+        closeCurrent()
+    }
+
+    private func closeCurrent() {
+        active = nil
+        openedFromKeyboard = false
+        switchingDirect = false
+        lastClosedAt = MonotonicClock.nowSeconds()
+    }
+}
+
+private struct ControlPressedKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var isControlPressed: Bool {
+        get { self[ControlPressedKey.self] }
+        set { self[ControlPressedKey.self] = newValue }
+    }
+}
+
+private struct StationaryPressButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .environment(\.isControlPressed, configuration.isPressed)
+    }
 }
 
 @MainActor
 final class HoverState: ObservableObject {
     @Published var hovering = false
-}
-
-@MainActor
-private final class ExplanationState: ObservableObject {
-    @Published var shown = false
 }
 
 @MainActor
@@ -227,6 +376,7 @@ private final class PopoverRevealState: ObservableObject {
 
 struct OriginPopoverReveal: ViewModifier {
     let edge: Edge
+    var skipAnimation = false
     @StateObject private var state = PopoverRevealState()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -250,15 +400,20 @@ struct OriginPopoverReveal: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        let scale: CGFloat = (state.visible || reduceMotion) ? 1.0 : 0.95
-        let offset: CGSize = state.visible ? .zero : startOffset
+        let shown = skipAnimation || state.visible
+        let scale: CGFloat = (shown || reduceMotion) ? 1.0 : 0.95
+        let offset: CGSize = shown ? .zero : startOffset
         content
             .scaleEffect(scale, anchor: anchor)
             .offset(offset)
-            .opacity(state.visible ? 1 : 0)
+            .opacity(shown ? 1 : 0)
             .onAppear {
-                withAnimation(reduceMotion ? Motion.reducedFade : Motion.popover) {
+                if skipAnimation {
                     state.visible = true
+                } else {
+                    withAnimation(reduceMotion ? Motion.reducedFade : Motion.popover) {
+                        state.visible = true
+                    }
                 }
             }
             .onDisappear {
@@ -267,19 +422,71 @@ struct OriginPopoverReveal: ViewModifier {
     }
 }
 
-private struct Explainer: ViewModifier {
+enum ExplainerHoverStyle {
+    case none
+    /// Tight fill for short text targets.
+    case pill
+    /// Faint, wider fill for large targets such as the hero reading.
+    case soft
+}
+
+private struct CoordinatedExplainer: ViewModifier {
     let explanation: Explanation
+    let id: PopoverID
     let edge: Edge
-    @StateObject private var state = ExplanationState()
+    let hoverStyle: ExplainerHoverStyle
+    let pressedScale: CGFloat
+    @EnvironmentObject private var popovers: PopoverCoordinator
+    @StateObject private var hover = HoverState()
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
-        Button { state.shown.toggle() } label: {
-            content.contentShape(Rectangle())
+        let isOpen = popovers.isPresented(id)
+        let trigger = Button {
+            popovers.toggle(id, fromKeyboard: false)
+        } label: {
+            content
+                .background {
+                    switch hoverStyle {
+                    case .pill:
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill((hover.hovering || isOpen) ? Theme.hoverFill(scheme) : Color.clear)
+                            .padding(.horizontal, -6)
+                            .padding(.vertical, -2)
+                            .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: hover.hovering || isOpen)
+                    case .soft:
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill((hover.hovering || isOpen) ? Theme.softHover(scheme) : Color.clear)
+                            .padding(.horizontal, -8)
+                            .padding(.vertical, -3)
+                            .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: hover.hovering || isOpen)
+                    case .none:
+                        EmptyView()
+                    }
+                }
+                .contentShape(Rectangle())
         }
-        .buttonStyle(PressButtonStyle(pressedScale: 0.985))
+
+        Group {
+            if pressedScale < 1.0 {
+                trigger.buttonStyle(PressButtonStyle(pressedScale: pressedScale))
+            } else {
+                trigger.buttonStyle(StationaryPressButtonStyle())
+            }
+        }
+        .onHover { hovering in
+            if hoverStyle != .none {
+                hover.hovering = hovering
+            }
+        }
         .accessibilityHint("Show \(explanation.title) details")
-        .popover(isPresented: $state.shown, arrowEdge: edge) {
-            ExplanationCard(explanation: explanation, edge: edge)
+        .popover(isPresented: popovers.binding(for: id), arrowEdge: edge) {
+            ExplanationCard(
+                explanation: explanation,
+                edge: edge,
+                skipAnimation: popovers.shouldSkipRevealAnimation
+            )
         }
     }
 }
@@ -287,49 +494,130 @@ private struct Explainer: ViewModifier {
 private struct ExplanationCard: View {
     let explanation: Explanation
     let edge: Edge
+    var skipAnimation = false
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         ExplanationContent(explanation: explanation)
-            .modifier(OriginPopoverReveal(edge: edge))
+            .modifier(OriginPopoverReveal(edge: edge, skipAnimation: skipAnimation))
             .presentationBackground(Theme.raised(scheme))
     }
 }
 
+@MainActor
+private final class DisclosureBox: ObservableObject {
+    @Published var expanded = false
+}
+
+/// Popover layout: title, one-line summary, key numbers, and one primary visual.
+/// Reference text, bands, sensor lists, and notes stay in a collapsed Details section.
 private struct ExplanationContent: View {
     let explanation: Explanation
+    @StateObject private var disclosure = DisclosureBox()
     @Environment(\.colorScheme) private var scheme
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var legendKeyWidth: CGFloat {
         for (key, _) in explanation.legend {
-            if case .text = key { return 38 }
+            if case .text = key { return 50 }
         }
         for (key, _) in explanation.legend {
             switch key {
-            case .line, .tick, .swatch: return 20
+            case .line, .tick, .swatch, .icon: return 20
             case .dot, .text: break
             }
         }
         return 12
     }
 
+    private var hasDetails: Bool {
+        !explanation.states.isEmpty
+            || explanation.scale != nil
+            || !explanation.sensors.isEmpty
+            || (!explanation.legend.isEmpty && !explanation.legendUpFront)
+            || explanation.note != nil
+            || explanation.memory?.hasDetails == true
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let isMemory = explanation.memory != nil
+        VStack(alignment: .leading, spacing: isMemory ? 16 : 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(explanation.title)
                     .font(TypeRamp.popoverTitle)
                     .tracking(TypeRamp.popoverTitleTracking)
                     .foregroundStyle(.primary)
-                Text(explanation.body)
-                    .font(TypeRamp.popoverBody)
-                    .foregroundStyle(Theme.mutedText(scheme))
-                    .lineSpacing(3.5)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                if !explanation.body.isEmpty {
+                    wrapping(Text(explanation.body))
+                        .font(TypeRamp.popoverBody)
+                        .foregroundStyle(Theme.mutedText(scheme))
+                        .lineSpacing(2.5)
+                }
             }
 
             if !explanation.metrics.isEmpty {
                 MetricsStrip(metrics: explanation.metrics)
+            }
+            if let memory = explanation.memory {
+                MemoryBreakdown(detail: memory, part: .summary)
+            }
+            if let scale = explanation.scale {
+                RangeBar(scale: scale, value: explanation.value, labeled: true, thickness: 6)
+            }
+            if !explanation.legend.isEmpty && explanation.legendUpFront {
+                legendWell
+            }
+
+            if hasDetails {
+                detailsToggle
+                if disclosure.expanded {
+                    details
+                        .transition(.opacity)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(isMemory ? 16 : 14)
+        .popoverOverflow(width: isMemory ? 348 : 308)
+    }
+
+    /// Wraps text to the fixed popover width. It never truncates with an ellipsis.
+    private func wrapping(_ text: Text) -> some View {
+        text
+            .lineLimit(nil)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var detailsToggle: some View {
+        Button {
+            withAnimation(reduceMotion ? Motion.reducedFade : Motion.enter) {
+                disclosure.expanded.toggle()
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "chevron.right")
+                    .font(IconSize.disclosure)
+                    .rotationEffect(.degrees(disclosure.expanded ? 90 : 0))
+                Text(disclosure.expanded ? "Hide details" : "Details")
+                    .font(TypeRamp.caption.weight(.medium))
+            }
+            .foregroundStyle(Theme.mutedText(scheme))
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(disclosure.expanded ? "Hide details" : "Show details")
+        .accessibilityValue(disclosure.expanded ? "Expanded" : "Collapsed")
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let memory = explanation.memory, memory.hasDetails {
+                MemoryBreakdown(detail: memory, part: .details)
             }
             if !explanation.states.isEmpty {
                 StateGuide(states: explanation.states)
@@ -344,48 +632,46 @@ private struct ExplanationContent: View {
                     unit: explanation.temperatureUnit
                 )
             }
-            if !explanation.legend.isEmpty {
-                let keyWidth = legendKeyWidth
-                VStack(alignment: .leading, spacing: 7) {
-                    ForEach(explanation.legend.indices, id: \.self) { index in
-                        let (key, meaning) = explanation.legend[index]
-                        HStack(spacing: 9) {
-                            keyView(key).frame(width: keyWidth, alignment: .center)
-                            Text(meaning)
-                                .font(TypeRamp.popoverBody)
-                                .foregroundStyle(.primary)
-                        }
-                    }
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.popoverWell(scheme),
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            if !explanation.legend.isEmpty && !explanation.legendUpFront {
+                legendWell
             }
             if explanation.scale?.source != nil || explanation.note != nil {
-                VStack(alignment: .leading, spacing: 6) {
-                    Rectangle()
-                        .fill(Theme.divider(scheme))
-                        .frame(height: Theme.hairline(displayScale))
-                        .padding(.bottom, 4)
+                VStack(alignment: .leading, spacing: 5) {
                     if let source = explanation.scale?.source {
-                        Text(source)
+                        wrapping(Text(source))
                             .font(TypeRamp.caption)
                             .foregroundStyle(Theme.mutedText(scheme))
+                            .textSelection(.enabled)
                     }
                     if let note = explanation.note {
-                        Text(note)
+                        wrapping(Text(note))
                             .font(TypeRamp.caption)
                             .foregroundStyle(Theme.mutedText(scheme))
-                            .lineSpacing(3)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .lineSpacing(2)
+                            .textSelection(.enabled)
                     }
                 }
             }
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(width: 304, alignment: .leading)
-        .padding(16)
+    }
+
+    private var legendWell: some View {
+        let keyWidth = legendKeyWidth
+        return VStack(alignment: .leading, spacing: 6) {
+            ForEach(explanation.legend.indices, id: \.self) { index in
+                let (key, meaning) = explanation.legend[index]
+                HStack(spacing: 9) {
+                    keyView(key).frame(width: keyWidth, alignment: .center)
+                    wrapping(Text(meaning))
+                        .font(TypeRamp.caption)
+                        .foregroundStyle(.primary)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.popoverWell(scheme),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     @ViewBuilder
@@ -393,21 +679,27 @@ private struct ExplanationContent: View {
         switch key {
         case .text(let label):
             Text(label)
-                .font(TypeRamp.caption.monospaced().weight(.medium))
+                .font(TypeRamp.readoutSmall.weight(.medium))
                 .fixedSize()
-                .padding(.horizontal, 4).padding(.vertical, 1)
+                .padding(.horizontal, 5).padding(.vertical, 1.5)
                 .background(Theme.hoverFill(scheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
         case .swatch(let tone):
-            RoundedRectangle(cornerRadius: 2.5, style: .continuous).fill(tone.color(scheme)).frame(width: 14, height: 8)
+            RoundedRectangle(cornerRadius: 2.5, style: .continuous).fill(tone.markColor(scheme)).frame(width: 14, height: 8)
         case .dot(let tone):
-            Circle().fill(tone.color(scheme)).frame(width: 7, height: 7)
+            Circle().fill(tone.markColor(scheme)).frame(width: 7, height: 7)
         case .line(let tone, let dashed):
             Path { path in
                 path.move(to: CGPoint(x: 0, y: 1))
                 path.addLine(to: CGPoint(x: 18, y: 1))
             }
-            .stroke(tone.color(scheme), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: dashed ? [3, 2] : []))
+            .stroke(tone.markColor(scheme), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: dashed ? [3, 2] : []))
             .frame(width: 18, height: 2)
+        case .icon(let systemImage, let tone):
+            Image(systemName: systemImage)
+                .font(IconSize.micro)
+                .foregroundStyle(tone.color(scheme))
+                .frame(width: 18, height: 15)
+                .background(tone.hue.map { Theme.wash($0, scheme) } ?? Theme.hoverFill(scheme), in: Capsule(style: .continuous))
         case .tick:
             ZStack(alignment: .leading) {
                 Capsule().fill(Theme.track(scheme)).frame(width: 18, height: 4)
@@ -436,10 +728,11 @@ private struct MetricsStrip: View {
                         .font(TypeRamp.caption)
                         .foregroundStyle(Theme.mutedText(scheme))
                     Text(metric.value)
-                        .font(TypeRamp.mono)
+                        .font(TypeRamp.readout)
                         .foregroundStyle(metric.tone?.color(scheme) ?? Color.primary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
+                        .textSelection(.enabled)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, index == 0 ? 0 : 10)
@@ -463,10 +756,11 @@ private struct StateGuide: View {
                 HStack(alignment: .center, spacing: 10) {
                     Capsule()
                         .fill(row.isCurrent ? row.tone.color(scheme) : Theme.track(scheme))
-                        .frame(width: 2.5, height: 26)
+                        .frame(width: 2.5)
+                        .padding(.vertical, 2)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(row.name)
-                            .font(TypeRamp.popoverBody.weight(row.isCurrent ? .semibold : .medium))
+                            .font(TypeRamp.popoverBody.weight(.medium))
                             .foregroundStyle(row.isCurrent ? Color.primary : Theme.mutedText(scheme))
                         Text(row.detail)
                             .font(TypeRamp.caption)
@@ -477,11 +771,12 @@ private struct StateGuide: View {
                     Spacer(minLength: 8)
                     if row.isCurrent {
                         Text("Now")
-                            .font(TypeRamp.monoSmall.weight(.semibold))
+                            .font(TypeRamp.readoutSmall.weight(.semibold))
                             .foregroundStyle(.primary)
                             .fixedSize()
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .background(row.isCurrent ? Theme.popoverHighlight(scheme) : Color.clear,
@@ -499,28 +794,39 @@ private struct SensorBreakdown: View {
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
-        let sorted = sensors.sorted { $0.value > $1.value }
+        let sorted = sensors.sorted { lhs, rhs in
+            let comparison = shortName(lhs).localizedStandardCompare(shortName(rhs))
+            if comparison != .orderedSame {
+                return comparison == .orderedAscending
+            }
+            return lhs.key < rhs.key
+        }
+        let hottestKey = sensors.max { $0.value < $1.value }?.key
         let columns = [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)]
         VStack(alignment: .leading, spacing: 8) {
-            Rectangle()
-                .fill(Theme.divider(scheme))
-                .frame(height: Theme.hairline(displayScale))
-                .padding(.bottom, 2)
-            Text("Live die sensors (\(sorted.count))")
+            Text("Sensors (\(sorted.count))")
                 .font(TypeRamp.caption.weight(.medium))
                 .foregroundStyle(Theme.mutedText(scheme))
             LazyVGrid(columns: columns, alignment: .leading, spacing: 6) {
                 ForEach(sorted) { sensor in
                     let tone = scale.band(for: sensor.value).tone
-                    HStack(spacing: 4) {
+                    let isHottest = sorted.count > 1 && sensor.key == hottestKey
+                    let valueColor: Color = {
+                        if tone == .high { return Theme.coral(scheme) }
+                        if isHottest && tone == .mid { return Theme.amber(scheme) }
+                        return Color.primary
+                    }()
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(shortName(sensor))
-                            .font(TypeRamp.caption)
-                            .foregroundStyle(Theme.mutedText(scheme))
+                            .font(isHottest ? TypeRamp.caption.weight(.medium) : TypeRamp.caption)
+                            .foregroundStyle(isHottest ? Color.primary : Theme.mutedText(scheme))
                             .lineLimit(1)
-                        Spacer(minLength: 4)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 6)
                         Text(unit.format(sensor.value, decimals: 0))
-                            .font(TypeRamp.monoSmall.weight(tone == .high ? .semibold : .regular))
-                            .foregroundStyle(tone == .high ? Theme.coral(scheme) : Color.primary)
+                            .font(TypeRamp.readoutSmall.weight(isHottest ? .semibold : .medium))
+                            .foregroundStyle(valueColor)
+                            .fixedSize()
                     }
                 }
             }
@@ -546,8 +852,7 @@ private struct ScaleGuide: View {
     var body: some View {
         let current = value.map(scale.band(for:))
         VStack(alignment: .leading, spacing: 10) {
-            RangeBar(scale: scale, value: value, labeled: true, thickness: 6)
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
                 ForEach(scale.bands) { band in
                     let isCurrent = band.id == current?.id
                     HStack(alignment: .firstTextBaseline, spacing: 9) {
@@ -556,12 +861,12 @@ private struct ScaleGuide: View {
                             .frame(width: 10, height: 10)
                             .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
                         VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 5) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Text(band.name)
                                     .font(TypeRamp.popoverBody.weight(.semibold))
                                     .foregroundStyle(.primary)
                                 Text(scale.rangeText(band, temperatureUnit: unit))
-                                    .font(TypeRamp.monoSmall)
+                                    .font(TypeRamp.readoutSmall)
                                     .foregroundStyle(Theme.mutedText(scheme))
                             }
                             Text(band.scenario)
@@ -573,12 +878,12 @@ private struct ScaleGuide: View {
                         Spacer(minLength: 8)
                         if isCurrent, let value {
                             Text("Now \(scale.formatValue(value, temperatureUnit: unit))")
-                                .font(TypeRamp.monoSmall.weight(.semibold))
+                                .font(TypeRamp.readoutSmall.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .fixedSize()
                         }
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .padding(.horizontal, 8).padding(.vertical, 5)
                     .background(isCurrent ? Theme.popoverHighlight(scheme) : Color.clear,
                                 in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
@@ -588,7 +893,17 @@ private struct ScaleGuide: View {
 }
 
 extension View {
-    func explainer(_ explanation: Explanation, edge: Edge = .bottom) -> some View {
-        modifier(Explainer(explanation: explanation, edge: edge))
+    func explainer(_ explanation: Explanation,
+                   id: PopoverID,
+                   edge: Edge = .bottom,
+                   hover: ExplainerHoverStyle = .none,
+                   pressedScale: CGFloat = 0.985) -> some View {
+        modifier(CoordinatedExplainer(
+            explanation: explanation,
+            id: id,
+            edge: edge,
+            hoverStyle: hover,
+            pressedScale: pressedScale
+        ))
     }
 }

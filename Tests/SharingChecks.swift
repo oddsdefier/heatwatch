@@ -42,7 +42,18 @@ enum SharingChecks {
         }
         let reading = snapshot(temperature: 40)
         let obs = SampleObservation(snapshot: reading, controls: controls)
-        let payload = SharedReadings(snapshot: reading, history: [HistoryPoint(date: date, cpu: 40, gpu: nil)])
+        let payload = SharedReadings(
+            snapshot: reading,
+            history: [
+                HistoryPoint(
+                    date: date,
+                    cpu: 40,
+                    gpu: nil,
+                    powerWatts: 15.2,
+                    likelyContributors: [HistoryContributor(name: "Editor", cpu: 125)]
+                )
+            ]
+        )
         let data = try payload.jsonData()
         let text = String(decoding: data, as: UTF8.self)
         precondition(!text.contains("applicationPaths"), "App paths must not exist in exported JSON")
@@ -53,7 +64,11 @@ enum SharingChecks {
         precondition(root["schemaVersion"] as? Int == 1)
         let units = root["units"] as! [String: String]
         precondition(units["cpu"] == "percent_one_core" && units["temperature"] == "celsius")
-        precondition((root["history"] as! [[String: Any]]).count == 1)
+        let exportedHistory = root["history"] as! [[String: Any]]
+        precondition(exportedHistory.count == 1)
+        precondition(exportedHistory[0]["likelyContributors"] == nil && exportedHistory[0]["powerWatts"] == nil
+                     && exportedHistory[0]["memoryPressure"] == nil && exportedHistory[0]["swapUsedBytes"] == nil,
+                     "HistoryPoint spike attribution must remain UI-only and not alter v1 Full JSON history")
         let exported = root["snapshot"] as! [String: Any]
         precondition(exported["date"] is String && exported["cpuTemperature"] as? Double == 40)
         precondition(exported["thermalState"] as? String == "Normal")
@@ -61,6 +76,20 @@ enum SharingChecks {
 
         let decoded = try JSONDecoder.iso8601.decode(Snapshot.self, from: JSONEncoder.iso8601.encode(reading))
         precondition(decoded == reading, "Snapshot must round-trip cleanly")
+
+        // Memory telemetry round-trips. Unavailable fields stay absent, never zero.
+        var withMemory = reading
+        withMemory.memory = MemoryStats(physicalBytes: 17_179_869_184, swapUsedBytes: 4_900_000_000)
+        withMemory.memoryLeaders = [MemoryLeader(name: "Brave Browser", memoryMB: 2048.5, processCount: 14, isSystem: false)]
+        let memoryData = try JSONEncoder.iso8601.encode(withMemory)
+        let decodedMemory = try JSONDecoder.iso8601.decode(Snapshot.self, from: memoryData)
+        precondition(decodedMemory == withMemory, "Memory telemetry must round-trip cleanly")
+        let memoryRoot = try JSONSerialization.jsonObject(with: memoryData) as! [String: Any]
+        let memoryObject = memoryRoot["memory"] as! [String: Any]
+        precondition(memoryObject["swapUsedBytes"] as? Int == 4_900_000_000)
+        precondition(memoryObject["compressedBytes"] == nil, "Unavailable compressed memory must not become zero")
+        let leaderObjects = memoryRoot["memoryLeaders"] as! [[String: Any]]
+        precondition(leaderObjects.count == 1 && leaderObjects[0]["name"] as? String == "Brave Browser")
 
         // CompactReport checks (small-model size, sanitization, redaction).
         let compactData = try CompactReport(observation: obs, redacted: false).jsonData(pretty: false)

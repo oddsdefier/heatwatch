@@ -1,6 +1,7 @@
 #include "Hardware.h"
 #include <IOKit/IOKitLib.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
 #include <libproc.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
@@ -8,6 +9,11 @@
 #include <signal.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -253,6 +259,149 @@ void hw_power_info(HWConnection *c, int *charging_out, double *power_watts_out) 
     if (power_watts_out) *power_watts_out = watts;
 }
 
+/* IOReport has no public header. Resolve it at run time so a missing symbol only hides the clock. */
+typedef struct {
+    CFDictionaryRef (*copy_channels)(CFStringRef, CFStringRef, uint64_t, uint64_t, uint64_t);
+    CFTypeRef (*subscribe)(void *, CFMutableDictionaryRef, CFMutableDictionaryRef *, uint64_t, CFTypeRef);
+    CFDictionaryRef (*sample)(CFTypeRef, CFMutableDictionaryRef, CFTypeRef);
+    CFDictionaryRef (*delta)(CFDictionaryRef, CFDictionaryRef, CFTypeRef);
+    int (*state_count)(CFDictionaryRef);
+    CFStringRef (*state_name)(CFDictionaryRef, int);
+    int64_t (*residency)(CFDictionaryRef, int);
+    CFStringRef (*channel_name)(CFDictionaryRef);
+} IOReportAPI;
+
+struct HWClock {
+    void *library;
+    IOReportAPI api;
+    CFTypeRef subscription;
+    CFMutableDictionaryRef channels;
+    CFDictionaryRef previous;
+    CFDataRef efficiency_table;
+    CFDataRef performance_table;
+};
+
+enum { CLOCK_ENTRY_SIZE = 8 };
+
+double hw_decode_clock_mhz(const uint8_t *table, size_t size, int index) {
+    if (!table || index < 0 || ((size_t)index + 1) * CLOCK_ENTRY_SIZE > size) return NAN;
+    uint32_t raw = 0;
+    memcpy(&raw, table + (size_t)index * CLOCK_ENTRY_SIZE, sizeof(raw));
+    /* Older chips store Hz. Newer chips store kHz. */
+    double mhz = raw >= 100000000U ? raw / 1e6 : raw / 1e3;
+    return mhz >= 100 && mhz <= 10000 ? mhz : NAN;
+}
+
+static int load_ioreport(void *library, IOReportAPI *api) {
+    *(void **)&api->copy_channels = dlsym(library, "IOReportCopyChannelsInGroup");
+    *(void **)&api->subscribe = dlsym(library, "IOReportCreateSubscription");
+    *(void **)&api->sample = dlsym(library, "IOReportCreateSamples");
+    *(void **)&api->delta = dlsym(library, "IOReportCreateSamplesDelta");
+    *(void **)&api->state_count = dlsym(library, "IOReportStateGetCount");
+    *(void **)&api->state_name = dlsym(library, "IOReportStateGetNameForIndex");
+    *(void **)&api->residency = dlsym(library, "IOReportStateGetResidency");
+    *(void **)&api->channel_name = dlsym(library, "IOReportChannelGetChannelName");
+    return api->copy_channels && api->subscribe && api->sample && api->delta
+        && api->state_count && api->state_name && api->residency && api->channel_name;
+}
+
+static CFDataRef copy_clock_table(io_service_t service, CFStringRef key) {
+    CFTypeRef value = IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0);
+    if (value && CFGetTypeID(value) == CFDataGetTypeID()) return value;
+    if (value) CFRelease(value);
+    return NULL;
+}
+
+HWClock *hw_clock_open(void) {
+    HWClock *clock = calloc(1, sizeof(*clock));
+    if (!clock) return NULL;
+    clock->library = dlopen("/usr/lib/libIOReport.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (!clock->library || !load_ioreport(clock->library, &clock->api)) goto fail;
+
+    io_service_t pmgr = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("pmgr"));
+    if (!pmgr) goto fail;
+    clock->efficiency_table = copy_clock_table(pmgr, CFSTR("voltage-states1-sram"));
+    clock->performance_table = copy_clock_table(pmgr, CFSTR("voltage-states5-sram"));
+    IOObjectRelease(pmgr);
+    if (!clock->efficiency_table || !clock->performance_table) goto fail;
+
+    CFDictionaryRef found = clock->api.copy_channels(
+        CFSTR("CPU Stats"), CFSTR("CPU Core Performance States"), 0, 0, 0);
+    if (!found) goto fail;
+    CFMutableDictionaryRef wanted = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, found);
+    CFRelease(found);
+    if (!wanted) goto fail;
+    clock->subscription = clock->api.subscribe(NULL, wanted, &clock->channels, 0, NULL);
+    CFRelease(wanted);
+    if (!clock->subscription || !clock->channels) goto fail;
+    return clock;
+
+fail:
+    hw_clock_close(clock);
+    return NULL;
+}
+
+void hw_clock_close(HWClock *clock) {
+    if (!clock) return;
+    if (clock->previous) CFRelease(clock->previous);
+    if (clock->channels) CFRelease(clock->channels);
+    if (clock->subscription) CFRelease(clock->subscription);
+    if (clock->efficiency_table) CFRelease(clock->efficiency_table);
+    if (clock->performance_table) CFRelease(clock->performance_table);
+    if (clock->library) dlclose(clock->library);
+    free(clock);
+}
+
+/* Adds one core's active time. Returns 0 if its states do not match a known clock table. */
+static int add_core_clock(const HWClock *clock, CFDictionaryRef core, double *weighted, double *active) {
+    char name[64] = "";
+    CFStringRef label = clock->api.channel_name(core);
+    if (!label || !CFStringGetCString(label, name, sizeof(name), kCFStringEncodingUTF8)) return 0;
+    CFDataRef table = strstr(name, "ECPU") ? clock->efficiency_table
+        : strstr(name, "PCPU") ? clock->performance_table : NULL;
+    if (!table) return 0;
+    const uint8_t *bytes = CFDataGetBytePtr(table);
+    size_t size = (size_t)CFDataGetLength(table);
+    int step = 0;
+    int count = clock->api.state_count(core);
+    for (int i = 0; i < count; i++) {
+        char state[32] = "";
+        CFStringRef state_label = clock->api.state_name(core, i);
+        if (!state_label || !CFStringGetCString(state_label, state, sizeof(state), kCFStringEncodingUTF8)) return 0;
+        if (state[0] != 'V') continue; /* IDLE, DOWN, and OFF have no clock. */
+        int64_t time = clock->api.residency(core, i);
+        double mhz = hw_decode_clock_mhz(bytes, size, step++);
+        if (isnan(mhz)) return 0;
+        if (time > 0) {
+            *weighted += mhz * (double)time;
+            *active += (double)time;
+        }
+    }
+    return step > 0 && (size_t)step * CLOCK_ENTRY_SIZE == size;
+}
+
+double hw_clock_mhz(HWClock *clock) {
+    if (!clock) return NAN;
+    CFDictionaryRef current = clock->api.sample(clock->subscription, clock->channels, NULL);
+    CFDictionaryRef previous = clock->previous;
+    clock->previous = current;
+    CFDictionaryRef delta = current && previous ? clock->api.delta(previous, current, NULL) : NULL;
+    if (previous) CFRelease(previous);
+    if (!delta) return NAN;
+
+    double weighted = 0, active = 0;
+    int valid = 0;
+    CFTypeRef cores = CFDictionaryGetValue(delta, CFSTR("IOReportChannels"));
+    if (cores && CFGetTypeID(cores) == CFArrayGetTypeID()) {
+        CFIndex count = CFArrayGetCount(cores);
+        valid = count > 0;
+        for (CFIndex i = 0; valid && i < count; i++)
+            valid = add_core_clock(clock, CFArrayGetValueAtIndex(cores, i), &weighted, &active);
+    }
+    CFRelease(delta);
+    return valid && active > 0 ? weighted / active : NAN;
+}
+
 double hw_gpu_usage(void) {
     io_iterator_t iterator = 0;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iterator) != KERN_SUCCESS)
@@ -327,6 +476,145 @@ static uint64_t bsd_birth(const struct proc_bsdinfo *bsd) {
     return bsd->pbi_start_tvsec * 1000000ULL + (bsd->pbi_start_tvusec & 0xFFFFFFFFULL);
 }
 
+typedef struct {
+    int32_t pid;
+    uint64_t gpu_ns;
+} HWGPUClientEntry;
+
+static int parse_creator_pid(CFStringRef creator, int32_t *pid_out) {
+    if (!creator || CFGetTypeID(creator) != CFStringGetTypeID()) return 0;
+    char buf[128];
+    if (!CFStringGetCString(creator, buf, (CFIndex)sizeof(buf), kCFStringEncodingUTF8)) return 0;
+    if (strncmp(buf, "pid ", 4) != 0) return 0;
+    char *end = NULL;
+    long val = strtol(buf + 4, &end, 10);
+    if (end == buf + 4 || val <= 0 || val > INT32_MAX) return 0;
+    *pid_out = (int32_t)val;
+    return 1;
+}
+
+static int cf_to_u64(CFTypeRef value, uint64_t *out) {
+    if (!value || CFGetTypeID(value) != CFNumberGetTypeID()) return 0;
+    int64_t signed_val = 0;
+    if (!CFNumberGetValue(value, kCFNumberSInt64Type, &signed_val) || signed_val < 0) return 0;
+    *out = (uint64_t)signed_val;
+    return 1;
+}
+
+/* Scans public IOAccelerator user clients without root to attribute accumulated GPU nanoseconds per PID. */
+static int collect_gpu_clients(HWGPUClientEntry **out_entries) {
+    *out_entries = NULL;
+    io_iterator_t iterator = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iterator) != KERN_SUCCESS) {
+        return 0;
+    }
+    int capacity = 64;
+    int used = 0;
+    HWGPUClientEntry *entries = calloc((size_t)capacity, sizeof(*entries));
+    if (!entries) {
+        IOObjectRelease(iterator);
+        return 0;
+    }
+    io_service_t accelerator;
+    while ((accelerator = IOIteratorNext(iterator))) {
+        io_iterator_t children = 0;
+        if (IORegistryEntryGetChildIterator(accelerator, kIOServicePlane, &children) == KERN_SUCCESS) {
+            io_registry_entry_t child;
+            while ((child = IOIteratorNext(children))) {
+                CFTypeRef creator = IORegistryEntryCreateCFProperty(child, CFSTR("IOUserClientCreator"), kCFAllocatorDefault, 0);
+                CFTypeRef usage = IORegistryEntryCreateCFProperty(child, CFSTR("AppUsage"), kCFAllocatorDefault, 0);
+                IOObjectRelease(child);
+                int32_t pid = 0;
+                if (creator && parse_creator_pid((CFStringRef)creator, &pid) && usage && CFGetTypeID(usage) == CFArrayGetTypeID()) {
+                    CFArrayRef array = (CFArrayRef)usage;
+                    CFIndex count = CFArrayGetCount(array);
+                    uint64_t total_ns = 0;
+                    int has_entry = 0;
+                    for (CFIndex i = 0; i < count; i++) {
+                        CFTypeRef elem = CFArrayGetValueAtIndex(array, i);
+                        if (!elem || CFGetTypeID(elem) != CFDictionaryGetTypeID()) continue;
+                        has_entry = 1;
+                        CFTypeRef t = CFDictionaryGetValue((CFDictionaryRef)elem, CFSTR("accumulatedGPUTime"));
+                        uint64_t gpu_time = 0;
+                        if (cf_to_u64(t, &gpu_time)) {
+                            total_ns += gpu_time;
+                        }
+                    }
+                    if (has_entry || total_ns > 0) {
+                        int merged = 0;
+                        for (int k = 0; k < used; k++) {
+                            if (entries[k].pid == pid) {
+                                entries[k].gpu_ns += total_ns;
+                                merged = 1;
+                                break;
+                            }
+                        }
+                        if (!merged) {
+                            if (used >= capacity) {
+                                int next_cap = capacity * 2;
+                                HWGPUClientEntry *grown = realloc(entries, (size_t)next_cap * sizeof(*entries));
+                                if (!grown) {
+                                    if (creator) CFRelease(creator);
+                                    if (usage) CFRelease(usage);
+                                    continue;
+                                }
+                                entries = grown;
+                                capacity = next_cap;
+                            }
+                            entries[used].pid = pid;
+                            entries[used].gpu_ns = total_ns;
+                            used++;
+                        }
+                    }
+                }
+                if (creator) CFRelease(creator);
+                if (usage) CFRelease(usage);
+            }
+            IOObjectRelease(children);
+        }
+        IOObjectRelease(accelerator);
+    }
+    IOObjectRelease(iterator);
+    if (used == 0) {
+        free(entries);
+        return 0;
+    }
+    *out_entries = entries;
+    return used;
+}
+
+static uint64_t fnv1a(uint64_t hash, const char *text, size_t limit) {
+    for (size_t i = 0; i < limit && text[i]; i++)
+        hash = (hash ^ (uint8_t)text[i]) * 1099511628211ULL;
+    return hash;
+}
+
+/* These runtimes hide the script name, because every script shares one executable. */
+static int is_shared_runtime(const struct proc_bsdinfo *bsd) {
+    return strcmp(bsd->pbi_comm, "node") == 0 || strcmp(bsd->pbi_comm, "bun") == 0
+        || strcmp(bsd->pbi_comm, "deno") == 0 || strncasecmp(bsd->pbi_comm, "python", 6) == 0;
+}
+
+static int runtime_title(pid_t pid, const struct proc_bsdinfo *bsd, char *buffer, uint32_t size) {
+    buffer[0] = 0;
+    if (!is_shared_runtime(bsd)) return 0;
+    uint64_t main_thread = 0; /* The kernel lists the main thread first. */
+    struct proc_threadinfo thread = {0};
+    if (proc_pidinfo(pid, PROC_PIDLISTTHREADS, 0, &main_thread, (int)sizeof(main_thread)) < (int)sizeof(main_thread)
+        || proc_pidinfo(pid, PROC_PIDTHREADINFO, main_thread, &thread, (int)sizeof(thread)) != (int)sizeof(thread))
+        return 0;
+    thread.pth_name[sizeof(thread.pth_name) - 1] = 0;
+    return (int)strlcpy(buffer, thread.pth_name, size);
+}
+
+/* The kernel replaces the command name on exec. A script sets its title after it starts. */
+static uint64_t image_tag(pid_t pid, const struct proc_bsdinfo *bsd) {
+    char title[MAXTHREADNAMESIZE];
+    runtime_title(pid, bsd, title, sizeof(title));
+    uint64_t hash = fnv1a(14695981039346656037ULL, bsd->pbi_comm, sizeof(bsd->pbi_comm));
+    return fnv1a(hash, title, sizeof(title));
+}
+
 int hw_processes(HWProcess **output) {
     *output = NULL;
     mach_timebase_info_data_t timebase;
@@ -336,6 +624,8 @@ int hw_processes(HWProcess **output) {
     if (count <= 0) return -1;
     HWProcess *items = calloc((size_t)count, sizeof(*items));
     if (!items) { free(pids); return -1; }
+    HWGPUClientEntry *gpu_clients = NULL;
+    int gpu_client_count = collect_gpu_clients(&gpu_clients);
     uid_t uid = getuid();
     int used = 0;
     for (int i = 0; i < count; i++) {
@@ -349,18 +639,32 @@ int hw_processes(HWProcess **output) {
         /* rusage CPU counters use Mach ticks, not nanoseconds, on Apple Silicon. */
         item->cpu_ns = (uint64_t)(((__uint128_t)usage.ri_user_time + usage.ri_system_time)
                                  * timebase.numer / timebase.denom);
+        item->system_cpu_ns = (uint64_t)((__uint128_t)usage.ri_system_time * timebase.numer / timebase.denom);
+        item->wakeups = usage.ri_pkg_idle_wkups + usage.ri_interrupt_wkups;
+        item->pageins = usage.ri_pageins;
         item->memory_bytes = usage.ri_phys_footprint;
+        item->disk_read_bytes = usage.ri_diskio_bytesread;
+        item->disk_write_bytes = usage.ri_diskio_byteswritten;
         item->disk_bytes = usage.ri_diskio_bytesread + usage.ri_diskio_byteswritten;
+        for (int g = 0; g < gpu_client_count; g++) {
+            if (gpu_clients[g].pid == (int32_t)pid) {
+                item->gpu_ns = gpu_clients[g].gpu_ns;
+                item->has_gpu_client = 1;
+                break;
+            }
+        }
         struct proc_bsdinfo bsd = {0};
         if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, (int)sizeof(bsd)) == (int)sizeof(bsd)) {
             item->ppid = (int32_t)bsd.pbi_ppid;
             item->bsd_birth = bsd_birth(&bsd);
+            item->image_tag = image_tag(pid, &bsd);
             item->is_own_user = (bsd.pbi_uid == uid) ? 1 : 0;
             item->is_stopped = (bsd.pbi_status == SSTOP) ? 1 : 0;
         } else {
             item->ppid = -1;
         }
     }
+    free(gpu_clients);
     free(pids);
     *output = items;
     return used;
@@ -407,6 +711,13 @@ int hw_signal_verified(int32_t pid, uint64_t birth, int sig) {
     return errno == ESRCH ? 0 : -1;
 }
 
+int hw_set_background_verified(int32_t pid, uint64_t birth, int enabled) {
+    if (!hw_process_alive(pid, birth)) return 0;
+    errno = 0;
+    if (setpriority(PRIO_DARWIN_PROCESS, (id_t)pid, enabled ? PRIO_DARWIN_BG : 0) == 0) return 1;
+    return errno == ESRCH ? 0 : -1;
+}
+
 int hw_process_path(int32_t pid, char *buffer, uint32_t size) {
     if (!buffer || size == 0) return 0;
     int length = proc_pidpath(pid, buffer, size);
@@ -415,5 +726,158 @@ int hw_process_path(int32_t pid, char *buffer, uint32_t size) {
     return length;
 }
 
+int hw_process_title(int32_t pid, char *buffer, uint32_t size) {
+    if (!buffer || size == 0) return 0;
+    buffer[0] = 0;
+    struct proc_bsdinfo bsd = {0};
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, (int)sizeof(bsd)) != (int)sizeof(bsd)) return 0;
+    return runtime_title(pid, &bsd, buffer, size);
+}
+
+static uint64_t monotonic_ms(void) {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000ULL;
+}
+
+/* Requests only numeric counters and start dates via bounded posix_spawn, never command lines. */
+int hw_read_ps_fallback(char **output) {
+    if (!output) return -1;
+    *output = NULL;
+
+    int fds[2] = {-1, -1};
+    if (pipe(fds) != 0) return -1;
+
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+
+    char arg0[] = "/bin/ps";
+    char arg1[] = "-axo";
+    char arg2[] = "pid=,time=,lstart=";
+    char *const argv[] = { arg0, arg1, arg2, NULL };
+    char env0[] = "LC_ALL=C";
+    char env1[] = "PATH=/usr/bin:/bin";
+    char *const envp[] = { env0, env1, NULL };
+
+    pid_t pid = -1;
+    int spawn_rc = posix_spawn(&pid, "/bin/ps", &actions, &attr, argv, envp);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    close(fds[1]);
+    if (spawn_rc != 0 || pid <= 0) {
+        close(fds[0]);
+        return -1;
+    }
+
+    if (fcntl(fds[0], F_SETFL, O_NONBLOCK) < 0) {
+        close(fds[0]);
+        kill(pid, SIGKILL);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return -1;
+    }
+
+    const size_t max_bytes = 1048576;
+    size_t capacity = 32768;
+    size_t used = 0;
+    char *buf = malloc(capacity + 1);
+    if (!buf) {
+        close(fds[0]);
+        kill(pid, SIGKILL);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return -1;
+    }
+
+    uint64_t deadline = monotonic_ms() + 2000ULL;
+    int reached_eof = 0;
+    int failed = 0;
+
+    while (1) {
+        if (used + 16384 > capacity) {
+            if (capacity >= max_bytes) { failed = 1; break; }
+            size_t next_cap = capacity * 2;
+            if (next_cap > max_bytes) next_cap = max_bytes;
+            char *grown = realloc(buf, next_cap + 1);
+            if (!grown) { failed = 1; break; }
+            buf = grown;
+            capacity = next_cap;
+        }
+        size_t space = capacity - used;
+        ssize_t n = read(fds[0], buf + used, space);
+        if (n > 0) {
+            used += (size_t)n;
+            if (used >= max_bytes) { failed = 1; break; }
+            continue;
+        }
+        if (n == 0) {
+            reached_eof = 1;
+            break;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN) {
+            uint64_t now = monotonic_ms();
+            if (now >= deadline) { failed = 1; break; }
+            int timeout_ms = (int)(deadline - now);
+            if (timeout_ms > 50) timeout_ms = 50;
+            struct pollfd pfd = { .fd = fds[0], .events = POLLIN, .revents = 0 };
+            int prc = poll(&pfd, 1, timeout_ms);
+            if (prc < 0 && errno != EINTR) { failed = 1; break; }
+            continue;
+        }
+        failed = 1;
+        break;
+    }
+    close(fds[0]);
+
+    int status = 0;
+    pid_t waited = 0;
+    if (reached_eof && !failed) {
+        while (1) {
+            waited = waitpid(pid, &status, WNOHANG);
+            if (waited == pid) break;
+            if (waited < 0) {
+                if (errno == EINTR) continue;
+                failed = 1;
+                break;
+            }
+            if (monotonic_ms() >= deadline) { failed = 1; break; }
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+            nanosleep(&ts, NULL);
+        }
+    }
+
+    if (failed || waited != pid) {
+        kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        free(buf);
+        return -1;
+    }
+
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        free(buf);
+        return -1;
+    }
+
+    buf[used] = '\0';
+    *output = buf;
+    return (int)used;
+}
+
 void hw_free_processes(HWProcess *items) { free(items); }
 void hw_free_tree(HWProcessNode *nodes) { free(nodes); }
+void hw_free_buffer(char *buffer) { free(buffer); }

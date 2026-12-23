@@ -65,15 +65,21 @@ enum SamplingEngineChecks {
 
     private static func checkCatalogAndParsers() {
         for (text, expected): (String, UInt64) in [
-            ("0:00.00", 0), ("0:00.29", 290_000_000), ("01:02.50", 62_500_000_000),
+            ("0:00.00", 0), ("0:00.29", 290_000_000), ("0:00.5", 500_000_000),
+            ("01:02.50", 62_500_000_000), ("01:02:03.25", 3_723_250_000_000),
             ("125:00", 7_500_000_000_000), ("1:02:03", 3_723_000_000_000),
             ("2-01:02:03", 176_523_000_000_000)
         ] {
             precondition(SamplingCatalog.cpuTime(text) == expected, "CPU time: \(text)")
         }
-        for bad in ["", "nonsense", "1", "1::2", "-1:00", "1:+2", "0:60.00", "1:60:00", "NaN:00", "-1-00:00:00"] {
+        for bad in ["", "nonsense", "1", "1::2", "-1:00", "1:+2", "0:60.00", "1:60:00", "NaN:00", "-1-00:00:00", "1:02.", "1:02:", "1:02.3.4", " 0:01.00"] {
             precondition(SamplingCatalog.cpuTime(bad) == nil)
         }
+        // AgentCatalog zero-syscall bundle basename edge cases
+        precondition(AgentCatalog.match(name: "Antigravity", app: "Antigravity", executablePath: nil, applicationPath: "/Applications/Antigravity.app/")?.id == "antigravity")
+        precondition(AgentCatalog.match(name: "LM Studio", app: "LM Studio", executablePath: nil, applicationPath: "/Applications/LM Studio.app")?.id == "lm-studio")
+        precondition(AgentCatalog.match(name: "Helper", app: "Helper", executablePath: "/Users/me/Library/Application Support/Cursor/helper", applicationPath: nil)?.id == "cursor")
+        precondition(AgentCatalog.match(name: "Helper", app: "Helper", executablePath: nil, applicationPath: "/Applications/.hidden") == nil)
         for chip in ["Apple M1", "Apple M2 Pro", "Apple M3 Max", "Apple M4", "Apple M4 Max", "Intel(R) Core(TM) i9"] {
             precondition(SamplingCatalog.isSupportedChip(chip))
             let entries = SamplingCatalog.sensorCatalog(for: chip)
@@ -153,7 +159,7 @@ enum SamplingEngineChecks {
         hw.advance(awake: 5)
         hw.paths[10] = "/Applications/Editor.app/Contents/MacOS/Editor"
         hw.nativeProcs = [NativeProcessSample(pid: 10, ppid: 1, birthNS: 50_000_000_000, cpuNS: 3_500_000_000, isOwnUser: true)]
-        hw.psOutput = "20 0:11.00 Mon Jan 01 12:00:00 2026\n"
+        hw.psOutput = "0020 0:11.00 Mon Jan 01 12:00:00 2026\n20 0:11.00 Mon Jan 01 12:00:00 2026 extra\n"
         let second = engine.sample(includeProcesses: true)
         precondition(hw.pathLookups[10] == 2, "Transient empty path must be retried")
         precondition(hw.pathLookups[20] == 1, "Cached identity must not re-query kernel path")

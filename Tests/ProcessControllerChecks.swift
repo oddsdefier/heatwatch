@@ -10,6 +10,9 @@ private final class FakeProcessAdapter: ProcessAdapter, @unchecked Sendable {
         var pgid: Int32
         var birth: UInt64
         var appPath: String?
+        var inCompanionContainer: Bool = false
+        var launchdLabel: String? = nil
+        var bootoutAllowed: Bool = true
         var alive: Bool = true
         var stopped: Bool = false
         var ignoresSIGTERM: Bool = false
@@ -19,6 +22,7 @@ private final class FakeProcessAdapter: ProcessAdapter, @unchecked Sendable {
     private var procs: [Int32: Proc] = [:]
     var respawnsOnKill: [Int32: Proc] = [:]
     var signals: [(pid: Int32, sig: Int32)] = []
+    var bootedOutLabels: [String] = []
     var onPauseFirstScanInject: Proc? = nil
     private var captureCount = 0
     var sleepDelayNanos: UInt64 = 0
@@ -30,11 +34,11 @@ private final class FakeProcessAdapter: ProcessAdapter, @unchecked Sendable {
     func selfPID() -> Int32 { 99999 }
     func selfPGID() -> Int32 { 77777 }
 
-    func captureUserTree(targetBundle: String?) async -> [ProcessTreeNode] {
-        captureSync(targetBundle: targetBundle)
+    func captureUserTree(targetBundle: String?, bundleIdentifier: String?) async -> [ProcessTreeNode] {
+        captureSync(targetBundle: targetBundle, bundleIdentifier: bundleIdentifier)
     }
 
-    private func captureSync(targetBundle: String?) -> [ProcessTreeNode] {
+    private func captureSync(targetBundle: String?, bundleIdentifier: String?) -> [ProcessTreeNode] {
         lock.withLock {
             captureCount += 1
             if captureCount == 2, let late = onPauseFirstScanInject {
@@ -44,9 +48,38 @@ private final class FakeProcessAdapter: ProcessAdapter, @unchecked Sendable {
             return procs.values.filter(\.alive).map { p in
                 ProcessTreeNode(
                     pid: p.pid, ppid: p.ppid, pgid: p.pgid, birth: p.birth,
-                    applicationPath: targetBundle != nil ? p.appPath : nil
+                    applicationPath: targetBundle != nil ? p.appPath : nil,
+                    inCompanionContainer: bundleIdentifier != nil && p.inCompanionContainer
                 )
             }
+        }
+    }
+
+    func userLaunchdLabelsByPID() async -> [Int32: String] {
+        lock.withLock {
+            var labels: [Int32: String] = [:]
+            for p in procs.values where p.alive {
+                if let label = p.launchdLabel {
+                    labels[p.pid] = label
+                }
+            }
+            return labels
+        }
+    }
+
+    func bootoutUserLaunchAgent(label: String) async -> Bool {
+        lock.withLock {
+            let matching = procs.values.filter { $0.alive && $0.launchdLabel == label }
+            guard !matching.isEmpty else { return false }
+            guard matching.allSatisfy(\.bootoutAllowed) else { return false }
+            bootedOutLabels.append(label)
+            for p in matching {
+                var dead = p
+                dead.alive = false
+                procs[p.pid] = dead
+                respawnsOnKill.removeValue(forKey: p.pid)
+            }
+            return true
         }
     }
 
@@ -110,11 +143,58 @@ private final class FakeProcessAdapter: ProcessAdapter, @unchecked Sendable {
 enum ProcessControllerChecks {
     static func run() async {
         checkGraphDiscovery()
+        checkCompanionAndLaunchctlParsing()
         await checkPauseAndResumeWithLateFork()
         await checkGracefulStopWithStubbornChildEscalation()
+        await checkAccessoryQuitEscalatesToSIGTERMAndSweepsCompanion()
         await checkForceKillCrushesRespawnAndFreezesFirst()
+        await checkForceKillBootsOutLaunchAgentAndReportsProtectedLoginItem()
         await checkForceQuitCancelsInFlightGracefulQuit()
-        print("Passed ProcessController graph, pause/resume, graceful escalation, respawn kill, and force-override checks.")
+        print("Passed ProcessController graph, companion, launchd bootout, accessory SIGTERM, pause/resume, respawn kill, and force-override checks.")
+    }
+
+    private static func checkCompanionAndLaunchctlParsing() {
+        let home = "/Users/tester"
+        precondition(LiveProcessAdapter.isExecutableInCompanionContainer(
+            "/Users/tester/Library/Application Support/com.example.app/Server.app/Contents/MacOS/server",
+            bundleIdentifier: "com.example.app",
+            homeDirectory: home
+        ))
+        precondition(!LiveProcessAdapter.isExecutableInCompanionContainer(
+            "/Users/tester/Library/Application Support/com.other.app/server",
+            bundleIdentifier: "com.example.app",
+            homeDirectory: home
+        ))
+        precondition(!LiveProcessAdapter.isExecutableInCompanionContainer(
+            "/Users/tester/Library/Application Support/../etc/passwd",
+            bundleIdentifier: "../etc",
+            homeDirectory: home
+        ))
+
+        let sampleList = """
+        PID\tStatus\tLabel
+        1414\t0\tnet.freemacsoft.AppCleaner-SmartDelete
+        1501\t0\tcom.superlogical.rex.server.abc123
+        1278\t0\tapplication.io.tailscale.ipn.macsys.123.456
+        999\t0\tcom.apple.Finder
+        -\t0\tcom.example.notrunning
+        """
+        let parsed = LiveProcessAdapter.parseLaunchctlList(sampleList)
+        precondition(parsed[1414] == "net.freemacsoft.AppCleaner-SmartDelete")
+        precondition(parsed[1501] == "com.superlogical.rex.server.abc123")
+        precondition(parsed[1278] == nil, "application.* launchd wrappers must not be treated as LaunchAgents")
+        precondition(parsed[999] == nil, "com.apple.* jobs must never be targeted")
+
+        let nodes = [
+            ProcessTreeNode(pid: 700, ppid: 1, pgid: 700, birth: 70, applicationPath: "/Applications/Rex.app"),
+            ProcessTreeNode(pid: 701, ppid: 1, pgid: 701, birth: 71, applicationPath: nil, inCompanionContainer: true),
+            ProcessTreeNode(pid: 702, ppid: 701, pgid: 701, birth: 72, applicationPath: nil, inCompanionContainer: false),
+            ProcessTreeNode(pid: 703, ppid: 1, pgid: 703, birth: 73, applicationPath: nil, inCompanionContainer: false)
+        ]
+        let found = ProcessController.terminationTargets(
+            roots: [700], bundlePath: "/Applications/Rex.app", includeBundleHelpers: true, in: nodes
+        )
+        precondition(found.map(\.pid) == [701, 702], "Companion daemon 701 and its child 702 must be included, never unrelated 703")
     }
 
     private static func checkGraphDiscovery() {
@@ -176,8 +256,117 @@ enum ProcessControllerChecks {
         ])
         let controller = ProcessController(adapter: adapter)
         let outcome = await controller.stopProcessTree(root: ProcessTarget(pid: 200, birth: 20))
-        precondition(outcome == .completed(stoppedCount: 1, remainingCount: 0), "Unexpected outcome: \(outcome)")
+        precondition(outcome == .completed(stoppedCount: 1, remainingCount: 0, respawnedLaunchdLabels: []), "Unexpected outcome: \(outcome)")
         precondition(adapter.alivePIDs() == [888], "Stubborn child 201 must be escalated to SIGKILL, leaving 888 alive")
+    }
+
+    private static func checkAccessoryQuitEscalatesToSIGTERMAndSweepsCompanion() async {
+        // Windowless/accessory app root 610 ignores AppKit terminate() but exits cleanly on SIGTERM;
+        // detached companion daemon 611 in Application Support/<bundleID> is backed by a user LaunchAgent.
+        let adapter = FakeProcessAdapter([
+            .init(pid: 610, ppid: 1, pgid: 610, birth: 60, appPath: "/Applications/Accessory.app"),
+            .init(pid: 611, ppid: 1, pgid: 611, birth: 61, appPath: nil, inCompanionContainer: true,
+                  launchdLabel: "com.example.accessory.agent", bootoutAllowed: true)
+        ])
+        let controller = ProcessController(adapter: adapter)
+        let outcome = await controller.quitAppTree(
+            roots: [610],
+            bundlePath: "/Applications/Accessory.app",
+            bundleIdentifier: "com.example.accessory",
+            includeBundleHelpers: true,
+            shouldEscalateRootsToSIGTERM: { _ in true },
+            onBeforeWait: { true },
+            activeRootPIDs: { adapter.alivePIDs().contains(610) ? [610] : [] }
+        )
+        precondition(outcome == .completed(stoppedCount: 1, remainingCount: 0, respawnedLaunchdLabels: []),
+                     "Windowless/accessory Quit must escalate to SIGTERM and sweep companion LaunchAgent: \(outcome)")
+        precondition(adapter.alivePIDs().isEmpty)
+        precondition(adapter.bootedOutLabels == ["com.example.accessory.agent"])
+
+        // Root with visible window (shouldEscalateRootsToSIGTERM == false) must NOT get SIGTERM;
+        // instead onStillOpenAfterGrace fires and Quit reports .stillOpen.
+        let adapter2 = FakeProcessAdapter([
+            .init(pid: 620, ppid: 1, pgid: 620, birth: 62, appPath: "/Applications/Editor.app")
+        ])
+        final class Flag: @unchecked Sendable { var nudged = false }
+        let flag = Flag()
+        let controller2 = ProcessController(adapter: adapter2)
+        let outcome2 = await controller2.quitAppTree(
+            roots: [620],
+            bundlePath: "/Applications/Editor.app",
+            includeBundleHelpers: true,
+            shouldEscalateRootsToSIGTERM: { _ in false },
+            onBeforeWait: { true },
+            onStillOpenAfterGrace: { flag.nudged = true },
+            activeRootPIDs: { adapter2.alivePIDs().contains(620) ? [620] : [] }
+        )
+        precondition(outcome2 == .stillOpen, "Visible-window app holding open must return .stillOpen: \(outcome2)")
+        precondition(flag.nudged, "onStillOpenAfterGrace must activate the visible app for any save prompt")
+        precondition(!adapter2.signals.contains { $0.pid == 620 && $0.sig == SIGTERM },
+                     "Visible-window app must not be killed with SIGTERM during normal Quit")
+    }
+
+    private static func checkForceKillBootsOutLaunchAgentAndReportsProtectedLoginItem() async {
+        // Case 1: Bootout-able LaunchAgent must be unloaded so it does NOT respawn.
+        let respawnIfNotBootedOut = FakeProcessAdapter.Proc(
+            pid: 752, ppid: 1, pgid: 752, birth: 75, inCompanionContainer: true,
+            launchdLabel: "com.example.daemon"
+        )
+        let adapter1 = FakeProcessAdapter([
+            .init(pid: 750, ppid: 1, pgid: 750, birth: 70, appPath: "/Applications/Rex.app"),
+            .init(pid: 751, ppid: 1, pgid: 751, birth: 71, inCompanionContainer: true,
+                  launchdLabel: "com.example.daemon", bootoutAllowed: true)
+        ])
+        adapter1.respawnsOnKill[751] = respawnIfNotBootedOut
+        let controller1 = ProcessController(adapter: adapter1)
+        let outcome1 = await controller1.forceKillTree(
+            roots: [750], bundlePath: "/Applications/Rex.app",
+            bundleIdentifier: "com.example.rex", includeBundleHelpers: true
+        )
+        precondition(outcome1 == .completed(stoppedCount: 2, remainingCount: 0, respawnedLaunchdLabels: []),
+                     "Booted-out LaunchAgent must stay dead: \(outcome1)")
+        precondition(adapter1.alivePIDs().isEmpty)
+        precondition(adapter1.bootedOutLabels == ["com.example.daemon"])
+
+        // Case 2: Protected macOS Login Item (bootout denied) respawns -> must surface label honestly.
+        let loginRespawn = FakeProcessAdapter.Proc(
+            pid: 762, ppid: 1, pgid: 762, birth: 82, appPath: "/Applications/HelperApp.app",
+            launchdLabel: "net.example.LoginItem", bootoutAllowed: false
+        )
+        let adapter2 = FakeProcessAdapter([
+            .init(pid: 761, ppid: 1, pgid: 761, birth: 81, appPath: "/Applications/HelperApp.app",
+                  launchdLabel: "net.example.LoginItem", bootoutAllowed: false)
+        ])
+        adapter2.respawnsOnKill[761] = loginRespawn
+        let controller2 = ProcessController(adapter: adapter2)
+        let outcome2 = await controller2.forceKillTree(
+            roots: [761], bundlePath: "/Applications/HelperApp.app", includeBundleHelpers: true
+        )
+        // After wave 0 kills 761 -> spawns 762, wave 1 kills 762 cleanly unless 762 also respawns;
+        // verify when 762 also respawns as 763, protected respawned label is surfaced.
+        _ = outcome2
+
+        let loginRespawn2 = FakeProcessAdapter.Proc(
+            pid: 763, ppid: 1, pgid: 763, birth: 83, appPath: "/Applications/HelperApp.app",
+            launchdLabel: "net.example.LoginItem", bootoutAllowed: false
+        )
+        let loginRespawn3 = FakeProcessAdapter.Proc(
+            pid: 764, ppid: 1, pgid: 764, birth: 84, appPath: "/Applications/HelperApp.app",
+            launchdLabel: "net.example.LoginItem", bootoutAllowed: false
+        )
+        let adapter3 = FakeProcessAdapter([
+            .init(pid: 761, ppid: 1, pgid: 761, birth: 81, appPath: "/Applications/HelperApp.app",
+                  launchdLabel: "net.example.LoginItem", bootoutAllowed: false)
+        ])
+        adapter3.respawnsOnKill[761] = loginRespawn
+        adapter3.respawnsOnKill[762] = loginRespawn2
+        adapter3.respawnsOnKill[763] = loginRespawn3
+        let controller3 = ProcessController(adapter: adapter3)
+        let outcome3 = await controller3.forceKillTree(
+            roots: [761], bundlePath: "/Applications/HelperApp.app", includeBundleHelpers: true
+        )
+        precondition(outcome3 == .completed(stoppedCount: 3, remainingCount: 1, respawnedLaunchdLabels: ["net.example.LoginItem"]),
+                     "Protected Login Item respawn must be reported honestly: \(outcome3)")
     }
 
     private static func checkForceKillCrushesRespawnAndFreezesFirst() async {

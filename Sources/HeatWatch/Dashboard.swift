@@ -1,6 +1,5 @@
 import AppKit
 import SwiftUI
-import Charts
 import HeatWatchCore
 
 @MainActor
@@ -12,7 +11,6 @@ final class PanelPresentation: ObservableObject {
 @MainActor
 final class DashboardState: ObservableObject {
     @Published var viewMode: ContributorViewMode = .apps
-    @Published var showSettings = false
     @Published var gearShortcutPressed = false
     private var gearPulseTask: Task<Void, Never>?
 
@@ -26,10 +24,9 @@ final class DashboardState: ObservableObject {
     }
 
     /// Briefly shows pressed feedback (150ms) when Preferences is triggered via Cmd+, shortcut.
-    func toggleSettingsFromKeyboard() {
+    func pulseGearShortcut() {
         gearPulseTask?.cancel()
         gearShortcutPressed = true
-        showSettings.toggle()
         gearPulseTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
             if !Task.isCancelled { self?.gearShortcutPressed = false }
@@ -38,21 +35,17 @@ final class DashboardState: ObservableObject {
 }
 
 @MainActor
-private enum IconCache {
-    private static let cache: NSCache<NSString, NSImage> = {
-        let store = NSCache<NSString, NSImage>()
-        store.countLimit = 64
-        return store
-    }()
+private final class RefreshFeedbackState: ObservableObject {
+    @Published var pulsing = false
+    private var pulseTask: Task<Void, Never>?
 
-    static func icon(forFile path: String) -> NSImage {
-        let key = path as NSString
-        if let existing = cache.object(forKey: key) {
-            return existing
+    func trigger() {
+        pulseTask?.cancel()
+        pulsing = true
+        pulseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(180))
+            if !Task.isCancelled { self?.pulsing = false }
         }
-        let image = NSWorkspace.shared.icon(forFile: path)
-        cache.setObject(image, forKey: key)
-        return image
     }
 }
 
@@ -62,42 +55,62 @@ struct Dashboard: View {
     @ObservedObject var monitor: Monitor
     @ObservedObject var preferences: Preferences
     @ObservedObject var presentation: PanelPresentation
-    @StateObject private var actions = AppActions()
+    @StateObject private var actions: AppActions
+    @StateObject private var chartScrub = ChartScrubState()
+    @StateObject private var rowOrder = RowOrderState()
+    @StateObject private var refreshFeedback = RefreshFeedbackState()
     @StateObject var viewState: DashboardState
+    @StateObject private var popovers: PopoverCoordinator
+    @StateObject private var shortcutsBridge: PanelShortcutsBridge
     @Environment(\.colorScheme) private var scheme
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(monitor: Monitor, viewState: DashboardState = DashboardState(),
-         preferences: Preferences = .shared,
-         presentation: PanelPresentation = PanelPresentation()) {
+    init(
+        monitor: Monitor,
+        viewState: DashboardState = DashboardState(),
+        preferences: Preferences = .shared,
+        presentation: PanelPresentation = PanelPresentation(),
+        popovers: PopoverCoordinator = PopoverCoordinator(),
+        shortcutsBridge: PanelShortcutsBridge = PanelShortcutsBridge()
+    ) {
         self.monitor = monitor
         self.preferences = preferences
         self.presentation = presentation
+        self._actions = StateObject(wrappedValue: AppActions(controller: monitor.controller))
         self._viewState = StateObject(wrappedValue: viewState)
+        self._popovers = StateObject(wrappedValue: popovers)
+        self._shortcutsBridge = StateObject(wrappedValue: shortcutsBridge)
     }
 
     var body: some View {
-        let openScale: CGFloat = (presentation.isOpen || reduceMotion) ? 1.0 : 0.945
+        let openScale: CGFloat = (presentation.isOpen || reduceMotion) ? 1.0 : 0.96
+        let openOffsetY: CGFloat = (presentation.isOpen || reduceMotion) ? 0 : -5
         let panelAnim: Animation = reduceMotion
             ? Motion.reducedFade
             : (presentation.isOpen ? Motion.enter : Motion.exit)
 
         VStack(spacing: 0) {
-            if let observation = monitor.observation {
-                content(observation)
-                    .padding(Metrics.inset)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                DashboardSkeleton(active: monitor.panelVisible)
-                    .padding(Metrics.inset)
-                    .accessibilityLabel("Reading sensors")
+            Group {
+                if let observation = monitor.observation {
+                    content(observation)
+                        .padding(Metrics.inset)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .transition(.opacity)
+                } else {
+                    DashboardSkeleton(active: monitor.panelVisible)
+                        .padding(Metrics.inset)
+                        .accessibilityLabel("Reading sensors")
+                        .transition(.opacity)
+                }
             }
+            .animation(Motion.reducedFade, value: monitor.observation != nil)
+
             Rectangle()
                 .fill(Theme.divider(scheme))
                 .frame(height: Theme.hairline(displayScale))
             footer
-                .padding(.horizontal, Metrics.inset)
+                .padding(.horizontal, Metrics.inset - 6)
                 .padding(.vertical, 10)
         }
         .frame(width: Self.panelWidth)
@@ -111,13 +124,51 @@ struct Dashboard: View {
                 .strokeBorder(Theme.panelRing(scheme), lineWidth: Theme.hairline(displayScale))
         )
         .scaleEffect(openScale, anchor: UnitPoint(x: presentation.anchorX, y: 0))
+        .offset(y: openOffsetY)
         .opacity(presentation.isOpen ? 1 : 0)
         .animation(panelAnim, value: presentation.isOpen)
-        .onAppear { actions.setPanelVisible(monitor.panelVisible) }
+        .environmentObject(popovers)
+        .onAppear {
+            configureBridge()
+            actions.setPanelVisible(monitor.panelVisible)
+        }
         .onChange(of: monitor.panelVisible) { _, visible in
             actions.setPanelVisible(visible)
+            if !visible {
+                rowOrder.reset()
+                chartScrub.reset()
+                actions.disarmInlineAction()
+            }
+        }
+        .onChange(of: viewState.viewMode) { _, _ in
+            rowOrder.reset()
+            actions.disarmInlineAction()
+        }
+        .onChange(of: shortcutsBridge.refreshPulseToken) { _, _ in
+            refreshFeedback.trigger()
         }
         .focusEffectDisabled()
+    }
+
+    private func configureBridge() {
+        shortcutsBridge.dismissTransientInteraction = { [weak actions, weak chartScrub] in
+            if let actions, actions.hasArmedInlineAction {
+                actions.disarmInlineAction()
+                return true
+            }
+            if let chartScrub, chartScrub.isPinned {
+                chartScrub.unpin()
+                return true
+            }
+            return false
+        }
+        shortcutsBridge.shouldSuppressAutoDismiss = { [weak actions] in
+            actions?.isActivatingTargetForSavePrompt ?? false
+        }
+        shortcutsBridge.onToggleSettingsShortcut = { [weak popovers, weak viewState] in
+            viewState?.pulseGearShortcut()
+            popovers?.toggle(.settings, fromKeyboard: true)
+        }
     }
 
     // MARK: Content
@@ -128,7 +179,7 @@ struct Dashboard: View {
             hero(snapshot)
 
             if let notice = snapshot.notice {
-                BannerRow(tone: .warning, text: notice)
+                InteractiveBannerRow(tone: .warning, text: notice)
                     .padding(.top, Metrics.heroGap)
             }
 
@@ -139,16 +190,29 @@ struct Dashboard: View {
                 .padding(.top, Metrics.sectionGap)
 
             if let actionNotice = actions.notice {
-                BannerRow(tone: actionNotice.tone, text: actionNotice.text, onHoverChanged: { hovered in
-                    actions.setNoticeHovered(hovered)
-                })
+                InteractiveBannerRow(
+                    tone: actionNotice.tone,
+                    text: actionNotice.text,
+                    actionTitle: actionNotice.action?.title,
+                    actionDestructive: actionNotice.action?.destructive ?? false,
+                    dismissible: actionNotice.dismissible,
+                    onAction: actionNotice.action != nil ? { actions.triggerNoticeAction() } : nil,
+                    onDismiss: actionNotice.dismissible ? { actions.dismissNotice() } : nil,
+                    onHoverChanged: { actions.setNoticeHovered($0) },
+                    onPressChanged: { actions.setNoticePressed($0) }
+                )
                 .padding(.top, Metrics.cardGap)
                 .transition(reduceMotion
                             ? .opacity
                             : .opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
             }
         }
-        .animation(reduceMotion ? Motion.reducedFade : Motion.enter, value: actions.notice)
+        .animation(
+            reduceMotion
+                ? Motion.reducedFade
+                : (actions.notice != nil ? Motion.enter : Motion.exit),
+            value: actions.notice
+        )
     }
 
     // MARK: Hero
@@ -157,98 +221,106 @@ struct Dashboard: View {
         let status = ThermalAssessment.status(for: snapshot)
         let unit = preferences.temperatureUnit
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
                 Text("CPU")
-                    .font(TypeRamp.caption.weight(.medium))
-                    .tracking(0.25)
-                    .foregroundStyle(Theme.mutedText(scheme))
-                if let watts = snapshot.systemPowerWatts {
-                    Text(String(format: "%.1f W", watts))
-                        .font(TypeRamp.monoSmall)
-                        .foregroundStyle(Theme.mutedText(scheme))
-                        .contentTransition(.numericText(value: watts))
-                        .animation(reduceMotion ? nil : Motion.number, value: watts)
-                }
-                if snapshot.memoryPressure == .warning || snapshot.memoryPressure == .critical {
-                    Text("Mem \(snapshot.memoryPressure.rawValue.lowercased())")
-                        .font(TypeRamp.caption.weight(.medium))
-                        .foregroundStyle(Theme.memoryColor(snapshot.memoryPressure, scheme))
-                }
-                Spacer(minLength: 4)
-                if monitor.panelVisible {
-                    TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                        let age = max(0, Int(timeline.date.timeIntervalSince(snapshot.date)))
-                        if age > 15 {
-                            Label("\(age)s", systemImage: "clock")
-                                .font(TypeRamp.monoSmall)
-                                .foregroundStyle(Theme.amber(scheme))
-                                .explainer(Explain.freshness(age: age))
-                        }
+                    .font(TypeRamp.title)
+                    .tracking(0.4)
+                    .opacity(refreshFeedback.pulsing ? 0.55 : 1.0)
+
+                if !snapshot.thermalState.isElevated {
+                    Circle()
+                        .fill(Theme.mutedText(scheme))
+                        .frame(width: 2, height: 2)
+                        .accessibilityHidden(true)
+                    pressureLabel(snapshot)
+                    if let clock = snapshot.cpuFrequencyGHz {
+                        ClockLabel(gigahertz: clock)
                     }
                 }
-                PressurePill(state: snapshot.thermalState)
-                    .explainer(Explain.state(snapshot))
+                Spacer(minLength: 6)
+                if monitor.panelVisible {
+                    StaleBadge(sampleDate: snapshot.date)
+                }
+                if let hue = LegendTone.memoryAlert(snapshot.memoryPressure)?.hue {
+                    MemoryChip(snapshot: snapshot, hue: hue, isActive: popovers.isPresented(.memory))
+                        .explainer(Explain.memory(snapshot, history: monitor.history), id: .memory, pressedScale: 0.97)
+                }
+                if snapshot.thermalState.isElevated {
+                    pressureLabel(snapshot)
+                }
             }
             .lineLimit(1)
+            .frame(height: 20)
 
-            HStack(alignment: .lastTextBaseline) {
-                HStack(alignment: .lastTextBaseline, spacing: 9) {
+            HStack(spacing: 8) {
+                HStack(spacing: 12) {
                     if let cpu = snapshot.cpuTemperature {
-                        let shownCPU = unit.convert(cpu)
                         Text(unit.format(cpu, decimals: 1))
                             .font(TypeRamp.display)
                             .tracking(TypeRamp.displayTracking)
-                            .monospacedDigit()
                             .foregroundStyle(.primary)
-                            .contentTransition(.numericText(value: shownCPU))
-                            .animation(reduceMotion ? nil : Motion.number, value: shownCPU)
                     } else {
                         Text("Unavailable")
                             .font(TypeRamp.value)
                             .tracking(TypeRamp.valueTracking)
                             .foregroundStyle(Theme.mutedText(scheme))
                     }
-                    HStack(spacing: 4) {
-                        if status == .warning || status == .critical {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(IconSize.micro)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if snapshot.cpuTemperature != nil || status != .unavailable {
+                            HStack(spacing: 4) {
+                                if status == .warning || status == .critical {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(IconSize.micro)
+                                }
+                                Text(status.rawValue)
+                                    .font(TypeRamp.statusValue)
+                            }
+                            .foregroundStyle(statusTint(status))
+                            .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: status)
                         }
-                        Text(status.rawValue)
-                            .font(TypeRamp.body.weight(.medium))
-                    }
-                    .foregroundStyle(statusTint(status))
-                    .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: status)
-                    if let slope = snapshot.cpuTrendPerMinute, abs(slope) >= 1.0 {
-                        Text(unit.formatSlope(slope))
-                            .font(TypeRamp.monoSmall)
-                            .foregroundStyle(slope > 0 ? Theme.coral(scheme) : Theme.sky(scheme))
-                            .contentTransition(.numericText(value: slope))
-                            .animation(reduceMotion ? nil : Motion.number, value: slope)
+                        if let slope = snapshot.cpuTrendPerMinute, abs(slope) >= 1.0 {
+                            Text(unit.formatSlope(slope))
+                                .font(TypeRamp.readoutSmall)
+                                .foregroundStyle(Theme.mutedText(scheme))
+                        }
                     }
                 }
-                .explainer(Explain.cpu(snapshot, unit: unit))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .explainer(Explain.cpu(snapshot, unit: unit), id: .cpu, hover: .soft, pressedScale: 0.995)
+                .help("CPU sensor details")
 
-                Spacer()
+                Spacer(minLength: 8)
 
-                HStack(alignment: .lastTextBaseline, spacing: 5) {
-                    Text("Peak")
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("Hottest core")
                         .font(TypeRamp.caption)
                         .foregroundStyle(Theme.mutedText(scheme))
                     Text(snapshot.cpuPeak.map { unit.format($0, decimals: 1) } ?? "Unavailable")
-                        .font(TypeRamp.mono)
+                        .font(snapshot.cpuPeak == nil ? TypeRamp.readout : TypeRamp.value)
                         .foregroundStyle(snapshot.cpuPeak == nil ? Theme.mutedText(scheme) : Color.primary)
-                        .contentTransition(.numericText(value: snapshot.cpuPeak ?? 0))
-                        .animation(reduceMotion ? nil : Motion.number, value: snapshot.cpuPeak)
                 }
-                .explainer(Explain.peak(snapshot, unit: unit))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .explainer(Explain.peak(snapshot, unit: unit), id: .peak, hover: .soft, pressedScale: 0.995)
+                .help("Hottest CPU sensor now")
             }
-            .frame(minHeight: 46, alignment: .bottom)
-            .padding(.top, 2)
+            .frame(height: Metrics.readingHeight)
+            .padding(.top, 4)
 
-            RangeBar(scale: .cpu, value: snapshot.cpuTemperature, thickness: 4, gaps: Theme.canvas(scheme), marker: true)
-                .padding(.top, 10)
+            RangeBar(scale: .cpu, value: snapshot.cpuTemperature, thickness: Metrics.meterHeight, gaps: Theme.canvas(scheme), marker: true)
+                .padding(.top, 8)
         }
         .accessibilityElement(children: .contain)
+    }
+
+    private func pressureLabel(_ snapshot: Snapshot) -> some View {
+        PressurePill(
+            state: snapshot.thermalState,
+            chip: snapshot.chip,
+            isActive: popovers.isPresented(.state)
+        )
+        .explainer(Explain.state(snapshot), id: .state, pressedScale: 0.97)
     }
 
     private func statusTint(_ status: HeatStatus) -> Color {
@@ -263,19 +335,7 @@ struct Dashboard: View {
     // MARK: Unified Thermal Instrument (Scope + Docked Sensor Readout Strip)
 
     private func instrumentBlock(_ snapshot: Snapshot) -> some View {
-        let windowMinutes = preferences.historyMinutes
         let unit = preferences.temperatureUnit
-        let cutoff = (monitor.history.last?.date ?? Date()).addingTimeInterval(-Double(windowMinutes * 60))
-        let visibleHistory = monitor.history.filter { $0.date >= cutoff }
-        let values = visibleHistory.flatMap { [$0.cpu, $0.gpu] }.compactMap { $0 }.map(unit.convert)
-        let low = values.min().map { (($0 - 4) / 5).rounded(.down) * 5 } ?? unit.convert(30)
-        let high = values.max().map { (($0 + 4) / 5).rounded(.up) * 5 } ?? unit.convert(80)
-        let cpuColor = (snapshot.cpuTemperature ?? 0) >= HeatStatus.hotThreshold
-            ? Theme.coral(scheme)
-            : Theme.amber(scheme)
-        let gpuColor = Theme.sky(scheme)
-        let latestCPU = visibleHistory.last(where: { $0.cpu != nil })
-
         let isFanless = snapshot.fanCount == 0 && snapshot.fanRPM == nil
         let isStopped = snapshot.fanRPM == 0
         let fanValue: String?
@@ -283,108 +343,104 @@ struct Dashboard: View {
         else if isStopped { fanValue = "Stopped" }
         else { fanValue = snapshot.fanRPM.map { "\(Int($0.rounded()))" } }
         let fanScale = HeatScale.fan(minimum: snapshot.fanMinimum, maximum: snapshot.fanMaximum)
+        let hairline = Theme.hairline(displayScale)
 
         return VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Text("Trend")
-                        .font(TypeRamp.caption.weight(.medium))
-                        .foregroundStyle(Theme.mutedText(scheme))
-                        .explainer(Explain.trend(minutes: windowMinutes,
-                                                 slope: snapshot.cpuTrendPerMinute,
-                                                 unit: unit))
-                    Segmented(selection: $preferences.historyMinutes,
-                              options: [("10m", 10), ("60m", 60)],
-                              compact: true)
-                    Spacer()
-                    traceKey("CPU", color: cpuColor, dashed: false)
-                    traceKey("GPU", color: gpuColor, dashed: true)
-                }
-
-                Chart {
-                    ForEach(visibleHistory) { point in
-                        if let gpu = point.gpu {
-                            LineMark(x: .value("Time", point.date), y: .value("Temperature", unit.convert(gpu)),
-                                     series: .value("Sensor", "GPU"))
-                                .foregroundStyle(gpuColor.opacity(0.85))
-                                .lineStyle(StrokeStyle(lineWidth: 1.3, lineCap: .round, dash: [3, 2.5]))
-                                .interpolationMethod(.monotone)
-                        }
-                        if let cpu = point.cpu {
-                            LineMark(x: .value("Time", point.date), y: .value("Temperature", unit.convert(cpu)),
-                                     series: .value("Sensor", "CPU"))
-                                .foregroundStyle(cpuColor)
-                                .lineStyle(StrokeStyle(lineWidth: 1.85, lineCap: .round))
-                                .interpolationMethod(.monotone)
-                        }
-                    }
-                    if let latest = latestCPU, let cpu = latest.cpu {
-                        PointMark(x: .value("Time", latest.date), y: .value("Temperature", unit.convert(cpu)))
-                            .symbolSize(22)
-                            .foregroundStyle(cpuColor)
-                    }
-                }
-                .chartYScale(domain: low...max(high, low + 10))
-                .chartXAxis(.hidden)
-                .chartYAxis {
-                    AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { value in
-                        AxisGridLine().foregroundStyle(Theme.divider(scheme))
-                        AxisValueLabel {
-                            if let degrees = value.as(Double.self) {
-                                Text("\(Int(degrees))°")
-                                    .font(TypeRamp.monoSmall)
-                            }
-                        }
-                        .foregroundStyle(Theme.mutedText(scheme))
-                    }
-                }
-                .frame(height: 64)
-                .accessibilityLabel("CPU and GPU temperatures over the last \(windowMinutes) minutes")
+            InteractiveTrendScope(
+                history: monitor.history,
+                snapshot: snapshot,
+                panelVisible: monitor.panelVisible,
+                preferences: preferences,
+                scrub: chartScrub
+            ) {
+                Text("Trend")
+                    .font(TypeRamp.title)
+                    .explainer(
+                        Explain.trend(
+                            minutes: preferences.historyMinutes,
+                            slope: snapshot.cpuTrendPerMinute,
+                            unit: unit
+                        ),
+                        id: .trend,
+                        hover: .pill
+                    )
+                Segmented(
+                    selection: $preferences.historyMinutes,
+                    options: [
+                        ("10m", 10, "Last 10 minutes"),
+                        ("60m", 60, "Last 60 minutes")
+                    ]
+                )
             }
             .padding(Metrics.cardPadding)
 
             Rectangle()
                 .fill(Theme.divider(scheme))
-                .frame(height: Theme.hairline(displayScale))
+                .frame(height: hairline)
 
             HStack(spacing: 0) {
-                SensorCell(label: "GPU",
-                           uppercase: true,
-                           icon: nil,
-                           value: snapshot.gpuTemperature.map { unit.format($0, decimals: 1) },
-                           detail: snapshot.gpuUsage.map { "\(Int($0.rounded()))%" },
-                           scale: .gpu,
-                           reading: snapshot.gpuTemperature)
-                    .explainer(Explain.gpu(snapshot, unit: unit))
+                SensorCell(
+                    label: "GPU",
+                    uppercase: true,
+                    value: snapshot.gpuTemperature.map { unit.format($0, decimals: 1) },
+                    isNumeric: snapshot.gpuTemperature != nil,
+                    detail: snapshot.gpuUsage.map { "\(Int($0.rounded()))%" },
+                    scale: .gpu,
+                    reading: snapshot.gpuTemperature,
+                    isActive: popovers.isPresented(.gpu)
+                )
+                .explainer(Explain.gpu(snapshot, unit: unit), id: .gpu, pressedScale: 1.0)
+                .help("GPU sensors")
 
-                Rectangle()
-                    .fill(Theme.divider(scheme))
-                    .frame(width: Theme.hairline(displayScale))
+                SensorCell(
+                    label: "Battery",
+                    uppercase: false,
+                    charging: snapshot.charging == true,
+                    value: snapshot.batteryTemperature.map { unit.format($0, decimals: 1) },
+                    isNumeric: snapshot.batteryTemperature != nil,
+                    detail: nil,
+                    scale: .battery,
+                    reading: snapshot.batteryTemperature,
+                    isActive: popovers.isPresented(.battery)
+                )
+                .explainer(Explain.battery(snapshot, unit: unit), id: .battery, pressedScale: 1.0)
+                .help("Battery temperature")
 
-                SensorCell(label: "Battery",
-                           uppercase: false,
-                           icon: snapshot.charging == true ? "bolt.fill" : nil,
-                           value: snapshot.batteryTemperature.map { unit.format($0, decimals: 1) },
-                           detail: nil,
-                           scale: .battery,
-                           reading: snapshot.batteryTemperature)
-                    .explainer(Explain.battery(snapshot, unit: unit))
-
-                Rectangle()
-                    .fill(Theme.divider(scheme))
-                    .frame(width: Theme.hairline(displayScale))
-
-                SensorCell(label: "Fan",
-                           uppercase: false,
-                           icon: nil,
-                           value: fanValue,
-                           detail: isFanless || isStopped ? nil : "rpm",
-                           scale: isFanless ? nil : fanScale,
-                           reading: snapshot.fanRPM)
-                    .explainer(Explain.fan(value: snapshot.fanRPM,
-                                           minimum: snapshot.fanMinimum,
-                                           maximum: snapshot.fanMaximum,
-                                           count: snapshot.fanCount))
+                SensorCell(
+                    label: "Fan",
+                    uppercase: false,
+                    value: fanValue,
+                    isNumeric: !isFanless && !isStopped && snapshot.fanRPM != nil,
+                    detail: isFanless || isStopped ? nil : "rpm",
+                    scale: isFanless ? nil : fanScale,
+                    reading: snapshot.fanRPM,
+                    isActive: popovers.isPresented(.fan)
+                )
+                .explainer(
+                    Explain.fan(
+                        value: snapshot.fanRPM,
+                        minimum: snapshot.fanMinimum,
+                        maximum: snapshot.fanMaximum,
+                        count: snapshot.fanCount
+                    ),
+                    id: .fan,
+                    pressedScale: 1.0
+                )
+                .help("Fan sensors")
+            }
+            .overlay {
+                HStack(spacing: 0) {
+                    Color.clear.frame(maxWidth: .infinity)
+                    Rectangle()
+                        .fill(Theme.divider(scheme))
+                        .frame(width: hairline)
+                    Color.clear.frame(maxWidth: .infinity)
+                    Rectangle()
+                        .fill(Theme.divider(scheme))
+                        .frame(width: hairline)
+                    Color.clear.frame(maxWidth: .infinity)
+                }
+                .allowsHitTesting(false)
             }
             .fixedSize(horizontal: false, vertical: true)
         }
@@ -392,38 +448,30 @@ struct Dashboard: View {
         .modifier(SurfaceCard())
     }
 
-    private func traceKey(_ name: String, color: Color, dashed: Bool) -> some View {
-        HStack(spacing: 5) {
-            Path { path in
-                path.move(to: CGPoint(x: 0, y: 1))
-                path.addLine(to: CGPoint(x: 10, y: 1))
-            }
-            .stroke(color, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, dash: dashed ? [2.5, 2] : []))
-            .frame(width: 10, height: 2)
-            Text(name)
-                .font(TypeRamp.caption)
-                .foregroundStyle(Theme.mutedText(scheme))
-        }
-    }
-
     // MARK: Contributors
 
     private func contributorsSection(_ observation: SampleObservation) -> some View {
         let snapshot = observation.snapshot
-        let collecting = snapshot.evidenceSeconds < 14.5
+        let collecting = snapshot.isWarmingUp
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text("Likely contributors")
-                    .font(TypeRamp.caption.weight(.medium))
-                    .foregroundStyle(Theme.mutedText(scheme))
-                    .explainer(Explain.contributors(snapshot, normalized: preferences.normalizeCPUByChip))
+                    .font(TypeRamp.title)
+                    .explainer(
+                        Explain.contributors(snapshot, normalized: preferences.normalizeCPUByChip),
+                        id: .contributors,
+                        hover: .pill
+                    )
                 Spacer()
-                Segmented(selection: $viewState.viewMode,
-                          options: [
-                              ("Apps", ContributorViewMode.apps),
-                              ("Trees", ContributorViewMode.trees),
-                              ("Procs", ContributorViewMode.processes)
-                          ])
+                Segmented(
+                    selection: $viewState.viewMode,
+                    options: [
+                        ("Apps", ContributorViewMode.apps, "Apps (⌘1)"),
+                        ("Trees", ContributorViewMode.trees, "Process trees (⌘2)"),
+                        ("Procs", ContributorViewMode.processes, "Processes (⌘3)"),
+                        ("Agents", ContributorViewMode.agents, "AI agents & models (⌘4)")
+                    ]
+                )
             }
 
             Group {
@@ -432,28 +480,37 @@ struct Dashboard: View {
                         .progressViewStyle(.linear)
                         .controlSize(.mini)
                         .tint(Theme.neutralBar(scheme))
-                        .explainer(Explain.collecting)
+                        .explainer(Explain.collecting, id: .collecting)
                 } else {
                     Color.clear
                 }
             }
-            .frame(height: 4)
+            .frame(height: 2)
 
             Group {
                 if snapshot.sampleSeconds == 0 {
                     ContributorSkeleton(active: monitor.panelVisible)
                 } else {
-                    Group {
-                        switch viewState.viewMode {
-                        case .apps:
-                            projectedContributorRows(observation, treeMode: false)
-                        case .trees:
-                            projectedContributorRows(observation, treeMode: true)
-                        case .processes:
-                            processRows(observation)
+                    OverflowScroll(maxHeight: Metrics.listHeight, fixedHeight: true) {
+                        Group {
+                            switch viewState.viewMode {
+                            case .apps:
+                                projectedContributorRows(observation, treeMode: false)
+                            case .trees:
+                                projectedContributorRows(observation, treeMode: true)
+                            case .processes:
+                                processRows(observation)
+                            case .agents:
+                                agentRows(observation)
+                            }
                         }
+                        .padding(.trailing, Metrics.scrollGutter)
                     }
+                    // On the scroll view, because its content does not run transitions by itself.
+                    .id(viewState.viewMode)
+                    .transition(.contentSwap)
                     .padding(.horizontal, -Metrics.rowBleed)
+                    .padding(.trailing, -Metrics.scrollGutter)
                 }
             }
             .frame(height: Metrics.listHeight, alignment: .top)
@@ -465,294 +522,848 @@ struct Dashboard: View {
             from: observation,
             treeMode: treeMode,
             normalizeByChip: preferences.normalizeCPUByChip,
-            limit: Metrics.rowLimit
+            limit: Metrics.rowCapacity
         )
+        let rowLocked = actions.hasArmedInlineAction || actions.hasActiveRowAction
+        let displayedRows = rowOrder.ordered(projected.rows, id: \.id, locked: rowLocked)
+        let displayedIDs = displayedRows.map(\.id)
+
         return VStack(spacing: Metrics.rowSpacing) {
-            if projected.rows.isEmpty {
+            if displayedRows.isEmpty {
                 EmptyListNote(
-                    title: "All apps are idle right now.",
-                    detail: "Processes using CPU appear here automatically."
+                    title: "All apps are idle",
+                    detail: "Apps that use CPU appear here."
                 )
             } else {
-                ForEach(projected.rows) { row in
+                ForEach(displayedRows) { row in
+                    let rowID = row.id
+                    let isHovered = rowOrder.hoveredRowID == rowID
+                    let armed = actions.armedRowAction?.id == rowID ? actions.armedRowAction : nil
+                    let active = actions.activeRowAction?.id == rowID ? actions.activeRowAction : nil
+
                     if row.isSystemSummary {
-                        UsageRow(iconKind: .system,
-                                 name: row.contributor.name,
-                                 subtitle: row.subtitle,
-                                 fraction: row.barFraction,
-                                 value: row.displayedCPU,
-                                 barTint: Theme.severityFill(row.severity, scheme),
-                                 valueTint: Theme.mutedText(scheme),
-                                 emphasized: false,
-                                 dimmed: false,
-                                 nudgeTrailingOnHover: true,
-                                 onTap: { viewState.viewMode = .processes }) {
+                        InteractiveUsageRow(
+                            iconKind: .system,
+                            name: row.contributor.name,
+                            subtitle: row.subtitle,
+                            fraction: row.barFraction,
+                            value: row.displayedCPU,
+                            barTint: Theme.severityFill(row.severity, scheme),
+                            valueTint: Theme.mutedText(scheme),
+                            dimmed: false,
+                            hovered: isHovered,
+                            hasTrailingActions: false,
+                            onTap: {
+                                viewState.viewMode = .processes
+                            }
+                        ) {
                             Image(systemName: "chevron.right")
                                 .font(IconSize.micro)
-                                .foregroundStyle(Theme.mutedText(scheme))
                         }
                         .help(row.tooltip)
                     } else {
-                        let iconKind: RowIcon = row.control.singleApplicationPath.map(RowIcon.app) ?? .tool
-                        UsageRow(iconKind: iconKind,
-                                 name: row.contributor.name,
-                                 subtitle: row.subtitle,
-                                 fraction: row.barFraction,
-                                 value: row.displayedCPU,
-                                 barTint: Theme.severityFill(row.severity, scheme),
-                                 valueTint: row.isDimmed ? Theme.mutedText(scheme)
-                                     : (row.isEmphasized ? Color.primary : Theme.mutedText(scheme)),
-                                 emphasized: row.isEmphasized,
-                                 dimmed: row.isDimmed,
-                                 onTap: nil) {
-                            actionsMenu(row.contributor.name, control: row.control, snapshotDate: observation.snapshot.date)
+                        let iconKind: ContributorRowIcon = row.control.primaryApplicationPath.map(ContributorRowIcon.app) ?? .tool
+                        let instances = actions.instances(for: row.control, snapshotDate: observation.snapshot.date)
+                        let policy = RowActionPolicy(
+                            control: row.control,
+                            instancePIDs: instances.map(\.processIdentifier),
+                            throttledPIDs: monitor.throttledPIDs
+                        )
+                        let hasActions = !instances.isEmpty || policy.canSignal
+                        let primaryAction = contributorPrimaryAction(
+                            rowID: rowID,
+                            name: row.contributor.name,
+                            control: row.control,
+                            instances: instances,
+                            canSignalCLI: policy.canSignal
+                        )
+                        let workloadPopoverID = PopoverID.workload(rowID)
+                        let onInspectWorkload: () -> Void = {
+                            popovers.toggle(workloadPopoverID, fromKeyboard: false)
+                        }
+
+                        InteractiveUsageRow(
+                            iconKind: iconKind,
+                            name: row.contributor.name,
+                            subtitle: row.subtitle,
+                            fraction: row.barFraction,
+                            value: row.displayedCPU,
+                            barTint: policy.isThrottled ? Theme.emerald(scheme) : Theme.severityFill(row.severity, scheme),
+                            valueTint: row.isDimmed ? Theme.mutedText(scheme)
+                                : (row.isEmphasized ? Color.primary : Theme.mutedText(scheme)),
+                            dimmed: row.isDimmed,
+                            hovered: isHovered,
+                            hasTrailingActions: hasActions,
+                            primaryAction: primaryAction,
+                            armedAction: armed,
+                            activeAction: active,
+                            onConfirmArmed: { actions.confirmArmedAction() },
+                            onCancelArmed: { actions.disarmInlineAction() },
+                            onForceEscalateActive: { actions.forceEscalateActiveAction() },
+                            onTap: onInspectWorkload
+                        ) {
+                            actionsMenu(
+                                rowID: rowID,
+                                name: row.contributor.name,
+                                control: row.control,
+                                instances: instances,
+                                policy: policy,
+                                onInspectWorkload: onInspectWorkload,
+                                rowHovered: isHovered
+                            )
                         }
                         .help(row.tooltip)
+                        .popover(isPresented: popovers.binding(for: workloadPopoverID), arrowEdge: .trailing) {
+                            WorkloadInspectorPopover(
+                                report: WorkloadInspector.analyze(
+                                    contributor: row.contributor,
+                                    workload: observation.snapshot.workloads[row.contributor.id],
+                                    snapshot: observation.snapshot,
+                                    isThrottled: policy.isThrottled
+                                ),
+                                isThrottled: policy.isThrottled,
+                                canThrottle: policy.canThrottle,
+                                onThrottleToggle: {
+                                    if policy.isThrottled {
+                                        actions.unthrottleTree(name: row.contributor.name, control: row.control) {
+                                            monitor.refreshAndSyncThrottle()
+                                        }
+                                    } else {
+                                        actions.throttleTree(name: row.contributor.name, control: row.control) {
+                                            monitor.refreshAndSyncThrottle()
+                                        }
+                                    }
+                                    popovers.dismissAll()
+                                },
+                                onCopyPID: { pid in
+                                    actions.copyPID(pid)
+                                }
+                            )
+                            .modifier(OriginPopoverReveal(edge: .trailing, skipAnimation: popovers.shouldSkipRevealAnimation))
+                            .presentationBackground(Theme.raised(scheme))
+                        }
                     }
                 }
             }
         }
+        .background(
+            InlineRowHoverTracker(
+                rowCount: displayedRows.count,
+                rowHeight: Metrics.rowHeight,
+                rowSpacing: Metrics.rowSpacing,
+                onHoverIndex: { index in
+                    rowOrder.updateHover(index: index, orderedIDs: displayedIDs, locked: rowLocked)
+                },
+                onOptionHeld: { held in
+                    rowOrder.setOptionHeld(held)
+                }
+            )
+        )
+        .onChange(of: rowLocked) { _, locked in
+            rowOrder.syncLock(locked: locked, orderedIDs: displayedIDs)
+        }
+    }
+
+    private func contributorPrimaryAction(
+        rowID: String,
+        name: String,
+        control: ContributorControl,
+        instances: [NSRunningApplication],
+        canSignalCLI: Bool
+    ) -> InlineRowPrimaryAction {
+        if !instances.isEmpty {
+            return .quitApp(
+                optionHeld: rowOrder.optionHeld,
+                onQuit: {
+                    actions.requestQuitApp(rowID: rowID, name: name, control: control) {
+                        monitor.refreshAndSyncThrottle()
+                    }
+                },
+                onForceQuit: {
+                    actions.executeForceQuitApp(rowID: rowID, name: name, control: control) {
+                        monitor.refreshAndSyncThrottle()
+                    }
+                }
+            )
+        }
+        if let pid = control.primaryPID, canSignalCLI {
+            return .processControls(
+                isPaused: control.isStopped,
+                optionHeld: rowOrder.optionHeld,
+                onPauseToggle: {
+                    if control.isStopped {
+                        actions.resumeProcess(pid: pid, birth: control.primaryBSDBirth, name: name) {
+                            monitor.refreshAndSyncThrottle()
+                        }
+                    } else {
+                        actions.pauseProcess(pid: pid, birth: control.primaryBSDBirth, name: name) {
+                            monitor.refreshAndSyncThrottle()
+                        }
+                    }
+                },
+                onStop: {
+                    actions.armStopProcess(
+                        rowID: rowID,
+                        pid: pid,
+                        birth: control.primaryBSDBirth,
+                        name: name,
+                        bundlePath: control.primaryApplicationPath,
+                        force: false
+                    ) { monitor.refreshAndSyncThrottle() }
+                },
+                onForceStop: {
+                    actions.executeStopProcess(
+                        rowID: rowID,
+                        pid: pid,
+                        birth: control.primaryBSDBirth,
+                        name: name,
+                        bundlePath: control.primaryApplicationPath,
+                        force: true
+                    ) { monitor.refreshAndSyncThrottle() }
+                }
+            )
+        }
+        return .none
     }
 
     private func processRows(_ observation: SampleObservation) -> some View {
-        let snapshot = observation.snapshot
-        let controls = observation.controls
-        let shown = Array(snapshot.processes.prefix(Metrics.rowLimit))
-        let rawScale = max(100, shown.map(\.cpu).max() ?? 0)
-        let cores = snapshot.cpuCores
+        let shown = ThermalAssessment.projectProcesses(
+            from: observation,
+            normalizeByChip: preferences.normalizeCPUByChip,
+            throttledPIDs: monitor.throttledPIDs,
+            limit: Metrics.rowCapacity
+        )
+        let rowLocked = actions.hasArmedInlineAction || actions.hasActiveRowAction
+        let displayedProcesses = rowOrder.ordered(shown, id: \.id, locked: rowLocked)
+        let displayedIDs = displayedProcesses.map(\.id)
+
         return VStack(spacing: Metrics.rowSpacing) {
-            if shown.isEmpty {
+            if displayedProcesses.isEmpty {
                 EmptyListNote(
-                    title: "No active processes above 0.1% CPU.",
-                    detail: "System is quiet in this sampling window."
+                    title: "No processes above 0.1% CPU",
+                    detail: "Busy processes appear here."
                 )
             } else {
-                ForEach(shown) { process in
-                    let pCtrl = controls.processControl(for: process.pid)
-                    let appCtrl = controls.contributorControl(for: process.app, treeMode: false)
-                    let isSys = pCtrl.isSystem || appCtrl.isSystem || process.pid == 0
-                    let iconKind: RowIcon = appCtrl.singleApplicationPath.map(RowIcon.app) ?? (isSys ? .system : .tool)
-                    let sev = ThermalAssessment.severity(rawCPU: process.cpu, isSystem: isSys, isOrphaned: process.isOrphaned)
-                    let notable = (process.cpu >= 25 && !isSys) || process.isOrphaned
-                    let subtitle: String? = {
-                        if pCtrl.isStopped { return "paused" }
-                        if process.isOrphaned { return "detached" }
-                        if let owner = process.treeApp, owner != process.name { return owner }
-                        return process.name.hasPrefix(process.app) ? nil : process.app
-                    }()
-                    UsageRow(iconKind: iconKind,
-                             name: process.name,
-                             subtitle: subtitle,
-                             fraction: process.cpu / rawScale,
-                             value: ThermalAssessment.normalizedCPU(process.cpu, cores: cores, normalize: preferences.normalizeCPUByChip),
-                             barTint: Theme.severityFill(sev, scheme),
-                             valueTint: pCtrl.isStopped ? Theme.mutedText(scheme)
-                                 : (notable ? Color.primary : Theme.mutedText(scheme)),
-                             emphasized: !pCtrl.isStopped && notable,
-                             dimmed: pCtrl.isStopped,
-                             onTap: nil) {
-                        processActionsMenu(process, control: pCtrl, isSystem: isSys)
+                ForEach(displayedProcesses) { row in
+                    let rowID = row.id
+                    let process = row.process
+                    let pCtrl = row.control
+                    let isHovered = rowOrder.hoveredRowID == rowID
+                    let armed = actions.armedRowAction?.id == rowID ? actions.armedRowAction : nil
+                    let active = actions.activeRowAction?.id == rowID ? actions.activeRowAction : nil
+                    let iconKind: ContributorRowIcon = row.applicationPath.map(ContributorRowIcon.app) ?? (pCtrl.isSystem ? .system : .tool)
+                    let primaryAction: InlineRowPrimaryAction = row.policy.canSignal
+                        ? .processControls(
+                            isPaused: pCtrl.isStopped,
+                            optionHeld: rowOrder.optionHeld,
+                            onPauseToggle: {
+                                if pCtrl.isStopped {
+                                    actions.resumeProcess(pid: process.pid, birth: pCtrl.bsdBirth, name: process.name) {
+                                        monitor.refreshAndSyncThrottle()
+                                    }
+                                } else {
+                                    actions.pauseProcess(pid: process.pid, birth: pCtrl.bsdBirth, name: process.name) {
+                                        monitor.refreshAndSyncThrottle()
+                                    }
+                                }
+                            },
+                            onStop: {
+                                actions.armStopProcess(
+                                    rowID: rowID,
+                                    pid: process.pid,
+                                    birth: pCtrl.bsdBirth,
+                                    name: process.name,
+                                    force: false
+                                ) { monitor.refreshAndSyncThrottle() }
+                            },
+                            onForceStop: {
+                                actions.executeStopProcess(
+                                    rowID: rowID,
+                                    pid: process.pid,
+                                    birth: pCtrl.bsdBirth,
+                                    name: process.name,
+                                    force: true
+                                ) { monitor.refreshAndSyncThrottle() }
+                            }
+                        )
+                        : .none
+
+                    InteractiveUsageRow(
+                        iconKind: iconKind,
+                        name: process.name,
+                        subtitle: row.subtitle,
+                        fraction: row.barFraction,
+                        value: row.displayedCPU,
+                        barTint: Theme.severityFill(row.severity, scheme),
+                        valueTint: row.isEmphasized ? Color.primary : Theme.mutedText(scheme),
+                        dimmed: row.isDimmed,
+                        hovered: isHovered,
+                        hasTrailingActions: row.hasActions,
+                        primaryAction: primaryAction,
+                        armedAction: armed,
+                        activeAction: active,
+                        onConfirmArmed: { actions.confirmArmedAction() },
+                        onCancelArmed: { actions.disarmInlineAction() },
+                        onForceEscalateActive: { actions.forceEscalateActiveAction() },
+                        onTap: nil
+                    ) {
+                        processActionsMenu(
+                            rowID: rowID,
+                            row: row,
+                            rowHovered: isHovered
+                        )
                     }
-                    .help(processTooltip(process, control: pCtrl))
+                    .help(row.tooltip)
                 }
             }
         }
+        .background(
+            InlineRowHoverTracker(
+                rowCount: displayedProcesses.count,
+                rowHeight: Metrics.rowHeight,
+                rowSpacing: Metrics.rowSpacing,
+                onHoverIndex: { index in
+                    rowOrder.updateHover(index: index, orderedIDs: displayedIDs, locked: rowLocked)
+                },
+                onOptionHeld: { held in
+                    rowOrder.setOptionHeld(held)
+                }
+            )
+        )
+        .onChange(of: rowLocked) { _, locked in
+            rowOrder.syncLock(locked: locked, orderedIDs: displayedIDs)
+        }
     }
 
-    private func processTooltip(_ p: ProcessReading, control: ProcessControl) -> String {
-        var parts = ["PID \(p.pid)", p.treeApp ?? p.app, String(format: "CPU %.1f%%", p.cpu)]
-        if p.memoryMB > 0 { parts.append("\(p.memoryMB) MB RAM") }
-        if p.diskMBPerSec >= 1.0 { parts.append(String(format: "%.1f MB/s disk", p.diskMBPerSec)) }
-        if p.burnSeconds >= 30 { parts.append("sustained \(Int(p.burnSeconds))s") }
-        if p.isOrphaned { parts.append("detached from parent") }
-        if control.isStopped { parts.append("paused (SIGSTOP)") }
-        return parts.joined(separator: " · ")
+    private func agentRows(_ observation: SampleObservation) -> some View {
+        let projected = ThermalAssessment.projectAgents(
+            from: observation,
+            normalizeByChip: preferences.normalizeCPUByChip,
+            throttledPIDs: monitor.throttledPIDs,
+            limit: Metrics.rowCapacity
+        )
+        let rowLocked = actions.hasArmedInlineAction || actions.hasActiveRowAction
+        let displayedRows = rowOrder.ordered(projected.rows, id: \.id, locked: rowLocked)
+        let displayedIDs = displayedRows.map(\.id)
+
+        return VStack(spacing: Metrics.rowSpacing) {
+            if displayedRows.isEmpty {
+                EmptyListNote(
+                    title: "No AI agents running",
+                    detail: "Finds Claude Code, Codex, Cursor, Ollama, and more."
+                )
+            } else {
+                ForEach(displayedRows) { row in
+                    let rowID = row.id
+                    let agent = row.agent
+                    let isHovered = rowOrder.hoveredRowID == rowID
+                    let armed = actions.armedRowAction?.id == rowID ? actions.armedRowAction : nil
+                    let active = actions.activeRowAction?.id == rowID ? actions.activeRowAction : nil
+                    let instances = actions.instances(for: row.control, snapshotDate: observation.snapshot.date)
+                    let policy = RowActionPolicy(
+                        control: row.control,
+                        instancePIDs: instances.map(\.processIdentifier),
+                        throttledPIDs: monitor.throttledPIDs
+                    )
+                    let canSignalCLI = policy.canSignal
+                    let canThrottle = policy.canThrottle
+                    let iconKind: ContributorRowIcon = row.control.primaryApplicationPath.map(ContributorRowIcon.app)
+                        ?? .agent(id: agent.id, kind: agent.kind)
+                    let popoverID = PopoverID.agentAdvisor(agent.id)
+                    let onOptimize: () -> Void = {
+                        popovers.toggle(popoverID, fromKeyboard: false)
+                    }
+                    let onThrottleToggle: () -> Void = {
+                        if row.isThrottled {
+                            actions.unthrottleTree(name: agent.name, control: row.control) {
+                                monitor.refreshAndSyncThrottle()
+                            }
+                        } else {
+                            actions.throttleTree(name: agent.name, control: row.control) {
+                                monitor.refreshAndSyncThrottle()
+                            }
+                        }
+                    }
+                    let onResume: (() -> Void)? = {
+                        guard row.control.isStopped, let pid = row.control.primaryPID, canSignalCLI else { return nil }
+                        return {
+                            actions.resumeProcess(pid: pid, birth: row.control.primaryBSDBirth, name: agent.name) {
+                                monitor.refreshAndSyncThrottle()
+                            }
+                        }
+                    }()
+                    let onForceStop: (() -> Void)? = {
+                        if !instances.isEmpty {
+                            return {
+                                actions.executeForceQuitApp(rowID: rowID, name: agent.name, control: row.control) {
+                                    monitor.refreshAndSyncThrottle()
+                                }
+                            }
+                        }
+                        if let pid = row.control.primaryPID, canSignalCLI {
+                            return {
+                                actions.executeStopProcess(
+                                    rowID: rowID,
+                                    pid: pid,
+                                    birth: row.control.primaryBSDBirth,
+                                    name: agent.name,
+                                    bundlePath: row.control.primaryApplicationPath,
+                                    force: true
+                                ) { monitor.refreshAndSyncThrottle() }
+                            }
+                        }
+                        return nil
+                    }()
+
+                    InteractiveUsageRow(
+                        iconKind: iconKind,
+                        name: agent.name,
+                        subtitle: row.subtitle,
+                        fraction: row.barFraction,
+                        value: row.displayedCPU,
+                        barTint: row.isThrottled ? Theme.emerald(scheme) : Theme.severityFill(row.severity, scheme),
+                        valueTint: row.isDimmed ? Theme.mutedText(scheme)
+                            : (row.isEmphasized ? Color.primary : Theme.mutedText(scheme)),
+                        dimmed: row.isDimmed,
+                        hovered: isHovered,
+                        hasTrailingActions: true,
+                        primaryAction: .agentControls(
+                            isThrottled: row.isThrottled,
+                            isPaused: row.control.isStopped,
+                            optionHeld: rowOrder.optionHeld,
+                            canControl: canThrottle,
+                            onThrottleToggle: onThrottleToggle,
+                            onResume: onResume,
+                            onOptimize: onOptimize,
+                            onForceStop: onForceStop
+                        ),
+                        armedAction: armed,
+                        activeAction: active,
+                        onConfirmArmed: { actions.confirmArmedAction() },
+                        onCancelArmed: { actions.disarmInlineAction() },
+                        onForceEscalateActive: { actions.forceEscalateActiveAction() },
+                        onTap: onOptimize
+                    ) {
+                        agentActionsMenu(
+                            rowID: rowID,
+                            row: row,
+                            instances: instances,
+                            canSignalCLI: canSignalCLI,
+                            canThrottle: canThrottle,
+                            onOptimize: onOptimize,
+                            onThrottleToggle: onThrottleToggle,
+                            rowHovered: isHovered
+                        )
+                    }
+                    .help(row.tooltip)
+                    .popover(isPresented: popovers.binding(for: popoverID), arrowEdge: .trailing) {
+                        AgentAdvisorPopover(
+                            report: AgentAdvisor.analyze(
+                                agent: agent,
+                                snapshot: observation.snapshot,
+                                isThrottled: row.isThrottled
+                            ),
+                            workerNames: agent.workerNames,
+                            isThrottled: row.isThrottled,
+                            canThrottle: canThrottle,
+                            onThrottleToggle: {
+                                onThrottleToggle()
+                                popovers.dismissAll()
+                            },
+                            onCopySnippet: { snippet in
+                                actions.copyGuardrailSnippet(snippet)
+                                popovers.dismissAll()
+                            }
+                        )
+                        .modifier(OriginPopoverReveal(edge: .trailing, skipAnimation: popovers.shouldSkipRevealAnimation))
+                        .presentationBackground(Theme.raised(scheme))
+                    }
+                }
+            }
+        }
+        .background(
+            InlineRowHoverTracker(
+                rowCount: displayedRows.count,
+                rowHeight: Metrics.rowHeight,
+                rowSpacing: Metrics.rowSpacing,
+                onHoverIndex: { index in
+                    rowOrder.updateHover(index: index, orderedIDs: displayedIDs, locked: rowLocked)
+                },
+                onOptionHeld: { held in
+                    rowOrder.setOptionHeld(held)
+                }
+            )
+        )
+        .onChange(of: rowLocked) { _, locked in
+            rowOrder.syncLock(locked: locked, orderedIDs: displayedIDs)
+        }
     }
 
     @ViewBuilder
-    private func actionsMenu(_ name: String, control: ContributorControl, snapshotDate: Date) -> some View {
-        let instances = actions.instances(for: control, snapshotDate: snapshotDate)
-        if !instances.isEmpty {
-            Menu {
+    private func agentActionsMenu(
+        rowID: String,
+        row: ProjectedAgentRow,
+        instances: [NSRunningApplication],
+        canSignalCLI: Bool,
+        canThrottle: Bool,
+        onOptimize: @escaping () -> Void,
+        onThrottleToggle: @escaping () -> Void,
+        rowHovered: Bool
+    ) -> some View {
+        let agent = row.agent
+        let control = row.control
+        Menu {
+            Button("Optimize…", action: onOptimize)
+            if canThrottle {
+                Button(row.isThrottled ? "Restore speed" : "Shift to E-cores", action: onThrottleToggle)
+            }
+            Divider()
+            if !instances.isEmpty {
                 if actions.hasRegularWindowInstance(instances) {
                     Button("Show app") { actions.show(control) }
                     Button("Hide app") { actions.hide(control) }
                     Divider()
                 }
-                if instances.count == 1 {
-                    Button("Quit app & helpers…") {
-                        actions.confirmQuit(name, control: control) { monitor.refresh() }
+                Button(instances.count > 1 ? "Quit all \(instances.count) instances…" : "Quit app") {
+                    actions.requestQuitApp(rowID: rowID, name: agent.name, control: control) {
+                        monitor.refreshAndSyncThrottle()
                     }
-                    Button("Force Quit app & helpers…", role: .destructive) {
-                        actions.confirmForceQuit(name, control: control) { monitor.refresh() }
+                }
+                Button("Force Quit app…", role: .destructive) {
+                    actions.armQuitApp(rowID: rowID, name: agent.name, control: control, force: true) {
+                        monitor.refreshAndSyncThrottle()
+                    }
+                }
+            } else if let pid = control.primaryPID, canSignalCLI {
+                if control.isStopped {
+                    Button("Resume tree") {
+                        actions.resumeProcess(pid: pid, birth: control.primaryBSDBirth, name: agent.name) {
+                            monitor.refreshAndSyncThrottle()
+                        }
+                    }
+                } else {
+                    Button("Pause tree") {
+                        actions.pauseProcess(pid: pid, birth: control.primaryBSDBirth, name: agent.name) {
+                            monitor.refreshAndSyncThrottle()
+                        }
+                    }
+                }
+                Button("Copy PID \(String(pid))") { actions.copyPID(pid) }
+                if let exe = control.executablePath {
+                    Button("Show in Finder") { actions.revealBinary(at: exe) }
+                }
+                Divider()
+                Button("Stop tree…") {
+                    actions.armStopProcess(
+                        rowID: rowID,
+                        pid: pid,
+                        birth: control.primaryBSDBirth,
+                        name: agent.name,
+                        bundlePath: control.primaryApplicationPath,
+                        force: false
+                    ) { monitor.refreshAndSyncThrottle() }
+                }
+                Button("Force Stop tree…", role: .destructive) {
+                    actions.armStopProcess(
+                        rowID: rowID,
+                        pid: pid,
+                        birth: control.primaryBSDBirth,
+                        name: agent.name,
+                        bundlePath: control.primaryApplicationPath,
+                        force: true
+                    ) { monitor.refreshAndSyncThrottle() }
+                }
+            }
+        } label: {
+            ellipsisLabel(rowHovered: rowHovered)
+        }
+        .menuStyle(.button)
+        .buttonStyle(PressButtonStyle(pressedScale: 0.97))
+        .menuIndicator(.hidden)
+        .focusable(false)
+        .focusEffectDisabled()
+        .accessibilityLabel("Actions for \(agent.name)")
+        .help("\(agent.name) actions")
+    }
+
+    @ViewBuilder
+    private func actionsMenu(
+        rowID: String,
+        name: String,
+        control: ContributorControl,
+        instances: [NSRunningApplication],
+        policy: RowActionPolicy,
+        onInspectWorkload: @escaping () -> Void,
+        rowHovered: Bool
+    ) -> some View {
+        if !instances.isEmpty {
+            Menu {
+                Button("Inspect…", action: onInspectWorkload)
+                Divider()
+                if actions.hasRegularWindowInstance(instances) {
+                    Button("Show app") { actions.show(control) }
+                    Button("Hide app") { actions.hide(control) }
+                    Divider()
+                }
+                if policy.canThrottle {
+                    Button(policy.isThrottled ? "Restore speed" : "Shift to E-cores") {
+                        if policy.isThrottled {
+                            actions.unthrottleTree(name: name, control: control) { monitor.refreshAndSyncThrottle() }
+                        } else {
+                            actions.throttleTree(name: name, control: control) { monitor.refreshAndSyncThrottle() }
+                        }
+                    }
+                    Divider()
+                }
+                if instances.count == 1 {
+                    Button("Quit app") {
+                        actions.requestQuitApp(rowID: rowID, name: name, control: control) { monitor.refreshAndSyncThrottle() }
+                    }
+                    Button("Force Quit app…", role: .destructive) {
+                        actions.armQuitApp(rowID: rowID, name: name, control: control, force: true) { monitor.refreshAndSyncThrottle() }
                     }
                 } else {
                     ForEach(instances, id: \.processIdentifier) { instance in
-                        Button("Quit instance \(instance.processIdentifier)…") {
-                            actions.confirmQuit(name, control: control, onlyPID: instance.processIdentifier) {
-                                monitor.refresh()
-                            }
+                        Button("Quit instance \(String(instance.processIdentifier))") {
+                            actions.requestQuitApp(
+                                rowID: rowID,
+                                name: name,
+                                control: control,
+                                onlyPID: instance.processIdentifier
+                            ) { monitor.refreshAndSyncThrottle() }
                         }
                     }
                     Button("Quit all \(instances.count) instances…") {
-                        actions.confirmQuit(name, control: control) { monitor.refresh() }
+                        actions.armQuitApp(rowID: rowID, name: name, control: control, force: false) { monitor.refreshAndSyncThrottle() }
                     }
                     Divider()
                     Button("Force Quit all \(instances.count) instances…", role: .destructive) {
-                        actions.confirmForceQuit(name, control: control) { monitor.refresh() }
+                        actions.armQuitApp(rowID: rowID, name: name, control: control, force: true) { monitor.refreshAndSyncThrottle() }
                     }
                 }
             } label: {
-                ellipsisLabel
+                ellipsisLabel(rowHovered: rowHovered)
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(PressButtonStyle(pressedScale: 0.97))
             .menuIndicator(.hidden)
+            .focusable(false)
             .focusEffectDisabled()
             .accessibilityLabel("Actions for \(name)")
-            .help("Show, hide, or quit \(name) and all child/helper processes.")
-        } else if let pid = control.primaryPID,
-                  actions.canSignalProcess(pid: pid, birth: control.primaryBSDBirth,
-                                           isOwnUser: control.isOwnUser,
-                                           isSystem: control.isSystem) {
+            .help("\(name) actions")
+        } else if let pid = control.primaryPID, policy.canSignal {
             Menu {
+                Button("Inspect…", action: onInspectWorkload)
+                Divider()
+                Button(policy.isThrottled ? "Restore speed" : "Shift to E-cores") {
+                    if policy.isThrottled {
+                        actions.unthrottleTree(name: name, control: control) {
+                            monitor.refreshAndSyncThrottle()
+                        }
+                    } else {
+                        actions.throttleTree(name: name, control: control) {
+                            monitor.refreshAndSyncThrottle()
+                        }
+                    }
+                }
                 if control.isStopped {
-                    Button("Resume tree (PID \(pid))") {
+                    Button("Resume tree") {
                         actions.resumeProcess(pid: pid, birth: control.primaryBSDBirth, name: name) {
-                            monitor.refresh()
+                            monitor.refreshAndSyncThrottle()
                         }
                     }
                 } else {
-                    Button("Pause tree (PID \(pid))") {
+                    Button("Pause tree") {
                         actions.pauseProcess(pid: pid, birth: control.primaryBSDBirth, name: name) {
-                            monitor.refresh()
+                            monitor.refreshAndSyncThrottle()
                         }
                     }
                 }
-                Button("Copy PID (\(pid))") { actions.copyPID(pid) }
+                Button("Copy PID \(String(pid))") { actions.copyPID(pid) }
                 if let exe = control.executablePath {
-                    Button("Reveal binary in Finder") { actions.revealBinary(at: exe) }
+                    Button("Show in Finder") { actions.revealBinary(at: exe) }
                 }
                 Divider()
-                Button("Stop & children…") {
-                    actions.confirmStopProcess(pid: pid, birth: control.primaryBSDBirth,
-                                               name: name, force: false) { monitor.refresh() }
+                Button("Stop tree…") {
+                    actions.armStopProcess(
+                        rowID: rowID,
+                        pid: pid,
+                        birth: control.primaryBSDBirth,
+                        name: name,
+                        bundlePath: control.primaryApplicationPath,
+                        force: false
+                    ) { monitor.refreshAndSyncThrottle() }
                 }
-                Button("Force Stop & children…", role: .destructive) {
-                    actions.confirmStopProcess(pid: pid, birth: control.primaryBSDBirth,
-                                               name: name, force: true) { monitor.refresh() }
+                Button("Force Stop tree…", role: .destructive) {
+                    actions.armStopProcess(
+                        rowID: rowID,
+                        pid: pid,
+                        birth: control.primaryBSDBirth,
+                        name: name,
+                        bundlePath: control.primaryApplicationPath,
+                        force: true
+                    ) { monitor.refreshAndSyncThrottle() }
                 }
             } label: {
-                ellipsisLabel
+                ellipsisLabel(rowHovered: rowHovered)
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(PressButtonStyle(pressedScale: 0.97))
             .menuIndicator(.hidden)
+            .focusable(false)
             .focusEffectDisabled()
             .accessibilityLabel("Process actions for \(name)")
-            .help("Pause, resume, inspect, or stop \(name) (PID \(pid)) and its child processes.")
+            .help("\(name) actions (PID \(pid))")
         }
     }
 
     @ViewBuilder
-    private func processActionsMenu(_ process: ProcessReading, control: ProcessControl, isSystem: Bool) -> some View {
-        let canControl = actions.canSignalProcess(pid: process.pid, birth: control.bsdBirth,
-                                                  isOwnUser: control.isOwnUser, isSystem: isSystem)
-        if canControl || control.executablePath != nil {
+    private func processActionsMenu(
+        rowID: String,
+        row: ProjectedProcessRow,
+        rowHovered: Bool
+    ) -> some View {
+        let process = row.process
+        let control = row.control
+        let canControl = row.policy.canSignal
+        if row.hasActions {
             Menu {
                 if canControl {
+                    let isThrottled = row.policy.isThrottled
+                    Button(isThrottled ? "Restore speed" : "Shift to E-cores") {
+                        if isThrottled {
+                            actions.unthrottleTree(name: process.name, control: control.treeControl(pid: process.pid)) {
+                                monitor.refreshAndSyncThrottle()
+                            }
+                        } else {
+                            actions.throttleTree(name: process.name, control: control.treeControl(pid: process.pid)) {
+                                monitor.refreshAndSyncThrottle()
+                            }
+                        }
+                    }
                     if control.isStopped {
                         Button("Resume tree") {
                             actions.resumeProcess(pid: process.pid, birth: control.bsdBirth, name: process.name) {
-                                monitor.refresh()
+                                monitor.refreshAndSyncThrottle()
                             }
                         }
                     } else {
                         Button("Pause tree") {
                             actions.pauseProcess(pid: process.pid, birth: control.bsdBirth, name: process.name) {
-                                monitor.refresh()
+                                monitor.refreshAndSyncThrottle()
                             }
                         }
                     }
                 }
-                Button("Copy PID (\(process.pid))") { actions.copyPID(process.pid) }
+                Button("Copy PID \(String(process.pid))") { actions.copyPID(process.pid) }
                 if let exe = control.executablePath {
-                    Button("Reveal binary in Finder") { actions.revealBinary(at: exe) }
+                    Button("Show in Finder") { actions.revealBinary(at: exe) }
                 }
                 if canControl {
                     Divider()
-                    Button("Stop & children…") {
-                        actions.confirmStopProcess(pid: process.pid, birth: control.bsdBirth,
-                                                   name: process.name, force: false) { monitor.refresh() }
+                    Button("Stop tree…") {
+                        actions.armStopProcess(
+                            rowID: rowID,
+                            pid: process.pid,
+                            birth: control.bsdBirth,
+                            name: process.name,
+                            force: false
+                        ) { monitor.refreshAndSyncThrottle() }
                     }
-                    Button("Force Stop & children…", role: .destructive) {
-                        actions.confirmStopProcess(pid: process.pid, birth: control.bsdBirth,
-                                                   name: process.name, force: true) { monitor.refresh() }
+                    Button("Force Stop tree…", role: .destructive) {
+                        actions.armStopProcess(
+                            rowID: rowID,
+                            pid: process.pid,
+                            birth: control.bsdBirth,
+                            name: process.name,
+                            force: true
+                        ) { monitor.refreshAndSyncThrottle() }
                     }
                 }
             } label: {
-                ellipsisLabel
+                ellipsisLabel(rowHovered: rowHovered)
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(PressButtonStyle(pressedScale: 0.97))
             .menuIndicator(.hidden)
+            .focusable(false)
             .focusEffectDisabled()
             .accessibilityLabel("Actions for \(process.name) PID \(process.pid)")
-            .help("Inspect, pause, or stop \(process.name) (PID \(process.pid)) and its child processes.")
+            .help("\(process.name) actions (PID \(process.pid))")
         }
     }
 
-    private var ellipsisLabel: some View {
-        Image(systemName: "ellipsis")
-            .font(IconSize.inline)
-            .frame(width: 22, height: 22)
-            .contentShape(Rectangle())
+    private func ellipsisLabel(rowHovered: Bool) -> some View {
+        InlineEllipsisLabel(rowHovered: rowHovered)
     }
 
     // MARK: Footer
 
     private var footer: some View {
-        HStack(spacing: 0) {
-            CopyFooterMenu(
+        let settingsOpen = popovers.isPresented(.settings)
+        return HStack(spacing: 0) {
+            CopyFooterControl(
                 copyState: monitor.copyState,
                 tint: copyButtonTint,
                 label: monitor.copyState.help,
-                disabled: monitor.observation == nil
-            ) { format in
-                monitor.copyReadings(format: format)
-            }
+                disabled: monitor.observation == nil,
+                externalPressed: shortcutsBridge.copyShortcutPressed,
+                onSelect: { format in
+                    monitor.copyReadings(format: format)
+                },
+                onHoverChanged: { hovered in
+                    monitor.setCopyHovered(hovered)
+                }
+            )
 
-            FooterButton(symbol: "waveform.path.ecg",
-                         tint: .primary,
-                         label: "Open Activity Monitor") {
+            FooterButton(
+                symbol: "waveform.path.ecg",
+                title: "Activity",
+                tint: Theme.mutedText(scheme),
+                label: "Open Activity Monitor"
+            ) {
                 NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
             }
 
             Spacer()
 
-            FooterButton(symbol: "gearshape",
-                         tint: viewState.showSettings ? Color.primary : Theme.mutedText(scheme),
-                         rotationDegrees: viewState.showSettings ? 24 : 0,
-                         externalPressed: viewState.gearShortcutPressed,
-                         label: "Preferences (⌘,)") {
-                viewState.showSettings.toggle()
+            FooterButton(
+                symbol: "gearshape",
+                title: "Settings",
+                tint: settingsOpen ? Color.primary : Theme.mutedText(scheme),
+                isActive: settingsOpen,
+                externalPressed: viewState.gearShortcutPressed,
+                label: "Settings (⌘,)"
+            ) {
+                popovers.toggle(.settings, fromKeyboard: false)
             }
-            .popover(isPresented: $viewState.showSettings, arrowEdge: .top) {
-                SettingsPopover(preferences: preferences)
-                    .modifier(OriginPopoverReveal(edge: .top))
-                    .presentationBackground(Theme.raised(scheme))
+            .popover(isPresented: popovers.binding(for: .settings), arrowEdge: .top) {
+                SettingsPopover(monitor: monitor, preferences: preferences)
+                    .modifier(OriginPopoverReveal(edge: .top, skipAnimation: popovers.shouldSkipRevealAnimation))
+                    .presentationBackground(Theme.card(scheme))
             }
 
-            FooterIconSurface(symbol: "questionmark.circle", tint: Theme.mutedText(scheme))
-                .accessibilityLabel("About these readings")
-                .explainer(Explain.about, edge: .top)
+            FooterIconSurface(
+                symbol: "questionmark.circle",
+                tint: Theme.mutedText(scheme),
+                isActive: popovers.isPresented(.about)
+            )
+            .accessibilityLabel("About these readings")
+            .help("About HeatWatch")
+            .explainer(Explain.about, id: .about, edge: .top, pressedScale: 0.97)
 
             Rectangle()
                 .fill(Theme.divider(scheme))
                 .frame(width: Theme.hairline(displayScale), height: 14)
                 .padding(.horizontal, 4)
 
-            FooterButton(symbol: "power",
-                         tint: Theme.mutedText(scheme),
-                         hoverTint: Theme.coral(scheme),
-                         label: "Quit HeatWatch") {
+            FooterButton(
+                symbol: "power",
+                title: "Quit",
+                tint: Theme.mutedText(scheme),
+                hoverTint: Theme.coral(scheme),
+                label: "Quit HeatWatch (⌘Q)"
+            ) {
                 NSApplication.shared.terminate(nil)
             }
         }
@@ -762,7 +1373,7 @@ struct Dashboard: View {
 
     private var copyButtonTint: Color {
         switch monitor.copyState {
-        case .idle: return .primary
+        case .idle: return Theme.mutedText(scheme)
         case .copied: return Theme.emerald(scheme)
         case .failed: return Theme.coral(scheme)
         }
@@ -772,75 +1383,130 @@ struct Dashboard: View {
 // MARK: Preferences Popover
 
 private struct SettingsPopover: View {
+    @ObservedObject var monitor: Monitor
     @ObservedObject var preferences: Preferences
     @Environment(\.colorScheme) private var scheme
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Preferences")
+            Text("Settings")
                 .font(TypeRamp.popoverTitle)
                 .tracking(TypeRamp.popoverTitleTracking)
 
-            VStack(alignment: .leading, spacing: 10) {
-                settingRow("Units") {
-                    Segmented(selection: $preferences.temperatureUnit,
-                              options: TemperatureUnit.allCases.map { ($0.label, $0) },
-                              compact: true)
+            VStack(alignment: .leading, spacing: 8) {
+                settingRow("Units", selection: $preferences.temperatureUnit, options: TemperatureUnit.allCases) {
+                    $0 == .celsius ? "Celsius" : "Fahrenheit"
                 }
-                settingRow("Menu bar") {
-                    Segmented(selection: $preferences.menuBarStyle,
-                              options: MenuBarStyle.allCases.map { ($0.label, $0) },
-                              compact: true)
-                }
-                settingRow("Sampling") {
-                    Segmented(selection: $preferences.samplingProfile,
-                              options: SamplingProfile.allCases.map { ($0.label, $0) },
-                              compact: true)
-                }
+                settingRow("Menu bar", selection: $preferences.menuBarStyle, options: MenuBarStyle.allCases) { $0.label }
+                settingRow("Sampling", selection: $preferences.samplingProfile,
+                           options: [.smart, .fast, .balanced, .saver]) { $0.label }
                 Text(preferences.samplingProfile.description)
                     .font(TypeRamp.caption)
                     .foregroundStyle(Theme.mutedText(scheme))
-                    .lineSpacing(2.5)
-                    .padding(.top, 1)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Rectangle()
                 .fill(Theme.divider(scheme))
                 .frame(height: Theme.hairline(displayScale))
 
-            VStack(alignment: .leading, spacing: 10) {
-                Toggle("Normalize CPU by chip cores", isOn: $preferences.normalizeCPUByChip)
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .font(TypeRamp.popoverBody)
-
-                Toggle("Heat & runaway alerts", isOn: $preferences.alertsEnabled)
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .font(TypeRamp.popoverBody)
-
+            VStack(alignment: .leading, spacing: 6) {
+                SettingsToggleRow(
+                    title: "Scale CPU to all cores",
+                    detail: preferences.normalizeCPUByChip ? "100% = all cores busy" : "100% = one core busy",
+                    help: "On: 100% means all cores are busy. Off: apps can exceed 100%.",
+                    isOn: $preferences.normalizeCPUByChip
+                )
+                SettingsToggleRow(title: "Heat & runaway alerts", isOn: $preferences.alertsEnabled)
                 if preferences.canConfigureLaunchAtLogin {
-                    Toggle("Launch at login", isOn: $preferences.launchAtLogin)
-                        .toggleStyle(.switch)
-                        .controlSize(.mini)
-                        .font(TypeRamp.popoverBody)
+                    SettingsToggleRow(
+                        title: "Launch at login",
+                        detail: preferences.launchAtLoginIssue,
+                        isOn: $preferences.launchAtLogin
+                    )
                 }
+            }
+
+            Rectangle()
+                .fill(Theme.divider(scheme))
+                .frame(height: Theme.hairline(displayScale))
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Agent guardrails")
+                    .font(TypeRamp.title)
+                    .padding(.bottom, 2)
+                SettingsToggleRow(
+                    title: "Throttle hot agents",
+                    detail: "Shifts to E-cores after \(Int(AgentGuardEngine.hotThrottleDelaySeconds)) s of heat.",
+                    help: "Shifts a hot agent to E-cores. Undo below.",
+                    isOn: $preferences.autoThrottleHotAgents
+                )
+                SettingsToggleRow(
+                    title: "Pause detached workers",
+                    detail: "Pauses busy workers with no parent.",
+                    help: "Pauses busy workers whose parent has quit. Resume below.",
+                    isOn: $preferences.autoPauseDetachedAgentWorkers
+                )
+                GuardActivitySection(
+                    log: monitor.guardLog,
+                    guardsOn: preferences.autoThrottleHotAgents || preferences.autoPauseDetachedAgentWorkers,
+                    exemptNames: $preferences.guardExemptNames,
+                    undo: { monitor.undoGuardEvent(id: $0) },
+                    allow: { monitor.exemptAndUndoGuardEvent(id: $0) }
+                )
             }
         }
         .padding(16)
-        .frame(width: 288, alignment: .leading)
+        .popoverOverflow(width: 328, maxHeight: 550)
         .onAppear { preferences.syncLaunchAtLogin() }
     }
 
-    private func settingRow<Control: View>(_ title: String, @ViewBuilder control: () -> Control) -> some View {
-        HStack {
+    private func settingRow<Value: Hashable>(
+        _ title: String, selection: Binding<Value>, options: [Value], label: @escaping (Value) -> String
+    ) -> some View {
+        HStack(spacing: 12) {
             Text(title)
                 .font(TypeRamp.popoverBody)
-                .foregroundStyle(Theme.mutedText(scheme))
-            Spacer()
-            control()
+                .frame(width: 80, alignment: .leading)
+                .accessibilityHidden(true)
+            Segmented(selection: selection, options: options.map { (label($0), $0, nil) })
+                .modifier(SegmentedKeyboardControl(title: title, selection: selection, options: options))
+            Spacer(minLength: 0)
         }
+        .frame(minHeight: 26)
+    }
+}
+
+private struct SettingsToggleRow: View {
+    let title: String
+    var detail: String?
+    var help: String?
+    @Binding var isOn: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Toggle(isOn: $isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(TypeRamp.popoverBody)
+                if let detail {
+                    Text(detail)
+                        .font(TypeRamp.caption)
+                        .foregroundStyle(Theme.mutedText(scheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .frame(minHeight: 26)
+        .help(help ?? "")
+        .accessibilityLabel(title)
+        .accessibilityHint(help ?? detail ?? "")
     }
 }
 
@@ -866,17 +1532,19 @@ private struct DashboardSkeleton: View {
                     Spacer()
                     skeletonPill(width: 96, height: 14)
                 }
+                .frame(height: 20)
                 HStack(alignment: .lastTextBaseline) {
                     skeletonPill(width: 118, height: 38)
                     Spacer()
                     skeletonPill(width: 68, height: 14)
                 }
-                .frame(minHeight: 46, alignment: .bottom)
-                .padding(.top, 2)
+                .frame(height: Metrics.readingHeight)
+                .padding(.top, 4)
                 Capsule()
                     .fill(Theme.track(scheme))
-                    .frame(height: 4)
-                    .padding(.top, 10)
+                    .frame(height: Metrics.meterHeight)
+                    .frame(height: MeterBar.markerSize, alignment: .center)
+                    .padding(.top, 8)
             }
 
             VStack(spacing: 0) {
@@ -886,9 +1554,22 @@ private struct DashboardSkeleton: View {
                         Spacer()
                         skeletonPill(width: 64, height: 10)
                     }
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Theme.skeletonFill(scheme))
-                        .frame(height: 64)
+                    .frame(height: 22)
+                    VStack(spacing: 6) {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Theme.skeletonFill(scheme))
+                            .frame(height: 64)
+                        HStack {
+                            skeletonPill(width: 24, height: 8)
+                            Spacer()
+                            skeletonPill(width: 20, height: 8)
+                            Spacer()
+                            skeletonPill(width: 22, height: 8)
+                        }
+                        .padding(.trailing, 32)
+                        .frame(height: 10)
+                    }
+                    .frame(height: 80)
                 }
                 .padding(Metrics.cardPadding)
 
@@ -903,10 +1584,11 @@ private struct DashboardSkeleton: View {
                                 .fill(Theme.divider(scheme))
                                 .frame(width: Theme.hairline(displayScale))
                         }
-                        VStack(alignment: .leading, spacing: 6) {
-                            skeletonPill(width: 44, height: 10)
+                        VStack(alignment: .leading, spacing: 4) {
+                            skeletonPill(width: 44, height: 11)
+                                .frame(height: 14)
                             skeletonPill(width: 56, height: 18)
-                            skeletonPill(width: 34, height: 9)
+                                .frame(height: 22, alignment: .leading)
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
@@ -923,9 +1605,10 @@ private struct DashboardSkeleton: View {
                 HStack {
                     skeletonPill(width: 100, height: 12)
                     Spacer()
-                    skeletonPill(width: 118, height: 22)
+                    skeletonPill(width: 118, height: 24)
+                        .frame(height: 28)
                 }
-                Color.clear.frame(height: 4)
+                Color.clear.frame(height: 2)
                 ContributorSkeleton(active: active)
                     .frame(height: Metrics.listHeight, alignment: .top)
             }
@@ -934,14 +1617,19 @@ private struct DashboardSkeleton: View {
         .opacity(pulse.pulsing && active && !reduceMotion ? 0.62 : 1.0)
         .onAppear { startBreathIfNeeded() }
         .onChange(of: active) { _, _ in startBreathIfNeeded() }
+        .onChange(of: reduceMotion) { _, _ in startBreathIfNeeded() }
     }
 
     private func startBreathIfNeeded() {
         guard active, !reduceMotion else {
-            pulse.pulsing = false
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                pulse.pulsing = false
+            }
             return
         }
-        withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
+        withAnimation(Motion.skeletonPulse.repeatForever(autoreverses: true)) {
             pulse.pulsing = true
         }
     }
@@ -967,33 +1655,42 @@ private struct ContributorSkeleton: View {
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(Theme.skeletonFill(scheme))
                         .frame(width: 18, height: 18)
+                        .frame(width: 20, height: 20)
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(Theme.skeletonFill(scheme))
                         .frame(width: nameWidths[index % nameWidths.count], height: 11)
                     Spacer(minLength: 6)
-                    Capsule()
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                         .fill(Theme.track(scheme))
-                        .frame(width: 56, height: 5)
+                        .frame(width: 54, height: 3)
                     RoundedRectangle(cornerRadius: 3, style: .continuous)
                         .fill(Theme.skeletonFill(scheme))
-                        .frame(width: 28, height: 11)
-                    Color.clear.frame(width: 22, height: 22)
+                        .frame(width: 30, height: 11)
+                        .frame(width: 42, alignment: .trailing)
+                    Color.clear.frame(width: 26, height: 28)
                 }
+                .padding(.horizontal, Metrics.rowBleed)
                 .padding(.vertical, 6)
                 .frame(height: Metrics.rowHeight)
             }
         }
+        .padding(.horizontal, -Metrics.rowBleed)
         .opacity(pulse.pulsing && active && !reduceMotion ? 0.62 : 1.0)
         .onAppear { startBreathIfNeeded() }
         .onChange(of: active) { _, _ in startBreathIfNeeded() }
+        .onChange(of: reduceMotion) { _, _ in startBreathIfNeeded() }
     }
 
     private func startBreathIfNeeded() {
         guard active, !reduceMotion else {
-            pulse.pulsing = false
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                pulse.pulsing = false
+            }
             return
         }
-        withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
+        withAnimation(Motion.skeletonPulse.repeatForever(autoreverses: true)) {
             pulse.pulsing = true
         }
     }
@@ -1022,103 +1719,278 @@ private struct EmptyListNote: View {
 // MARK: Supporting Views
 
 private enum Metrics {
-    static let panelRadius: CGFloat = 26
+    static let panelRadius: CGFloat = 16
     static let inset: CGFloat = 16
-    static let cardRadius: CGFloat = panelRadius - inset
-    static let controlRadius: CGFloat = 8
+    static let cardRadius: CGFloat = 10
+    static let controlRadius: CGFloat = 6
     static let cardPadding: CGFloat = 12
     static let cardGap: CGFloat = 8
     static let heroGap: CGFloat = 14
-    static let sectionGap: CGFloat = 18
+    static let readingHeight: CGFloat = 54
+    static let meterHeight: CGFloat = 3
+    static let sectionGap: CGFloat = 16
     static let rowBleed: CGFloat = 8
-    static let rowHeight: CGFloat = 36
+    static let scrollGutter: CGFloat = 5
+    static let rowHeight: CGFloat = 35
     static let rowSpacing: CGFloat = 2
+    /// Rows visible without scrolling. It sets the list height and the skeleton.
     static let rowLimit = 5
+    /// Rows the list holds. Rows past `rowLimit` scroll.
+    static let rowCapacity = 12
     static let listHeight = CGFloat(rowLimit) * rowHeight + CGFloat(rowLimit - 1) * rowSpacing
     static let segmentPadding: CGFloat = 2
 }
 
-private struct PressurePill: View {
-    let state: ThermalPressure
+struct StatusChip: View {
+    let text: String
+    var systemImage: String?
+    let hue: SignalHue
+    var isActive = false
     @StateObject private var hover = HoverState()
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let labelColor: Color = state.isElevated
-            ? Theme.thermalColor(state, scheme)
-            : (hover.hovering ? Color.primary : Theme.mutedText(scheme))
+        let lit = hover.hovering || isActive
         HStack(spacing: 4) {
-            if state == .high || state == .critical {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(IconSize.micro)
+            if let systemImage {
+                Image(systemName: systemImage)
+                    .font(IconSize.badge)
             }
-            Text("Pressure \(state.rawValue.lowercased())")
-                .font(TypeRamp.caption.weight(state.isElevated ? .medium : .regular))
+            Text(text)
+                .font(TypeRamp.readoutSmall)
         }
-        .foregroundStyle(labelColor)
+        .foregroundStyle(Theme.ink(hue, scheme))
         .padding(.horizontal, 7)
-        .padding(.vertical, 2)
-        .background(hover.hovering ? Theme.hoverFill(scheme) : Color.clear,
-                    in: Capsule())
+        .padding(.vertical, 2.5)
+        .background(lit || hue != .amber ? Theme.wash(hue, scheme, lit: lit) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: Metrics.controlRadius))
+        .fixedSize()
+        .contentShape(Rectangle())
         .onHover { hover.hovering = $0 }
-        .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: hover.hovering)
+        .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: lit)
+    }
+}
+
+/// Memory alert chip. It shows only while macOS reports warning or critical memory pressure.
+private struct MemoryChip: View {
+    let snapshot: Snapshot
+    let hue: SignalHue
+    var isActive = false
+
+    private var label: String {
+        snapshot.memoryPressure == .critical ? "Memory critical" : "Memory low"
+    }
+
+    private var spokenSwap: String {
+        snapshot.memory.swapUsedBytes.map { ", \(MemoryFormat.bytes($0)) swap used" } ?? ""
+    }
+
+    var body: some View {
+        StatusChip(
+            text: label,
+            systemImage: "memorychip",
+            hue: hue,
+            isActive: isActive
+        )
+        .help("Memory pressure, swap, and largest apps")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Memory pressure \(snapshot.memoryPressure.rawValue.lowercased())\(spokenSwap)")
+    }
+}
+
+/// Mean clock of active CPU cores. Dimmer than the chip name beside it.
+private struct ClockLabel: View {
+    let gigahertz: Double
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let text = String(format: "%.1f GHz", gigahertz)
+        Text(text)
+            .font(TypeRamp.body.monospacedDigit())
+            .foregroundStyle(Theme.mutedText(scheme))
+            .fixedSize()
+            .help("Average clock of active CPU cores")
+            .accessibilityLabel("CPU clock speed \(text)")
+    }
+}
+
+/// macOS heat pressure. Normal shows the chip name in quiet text. Raised states show a tinted chip.
+private struct PressurePill: View {
+    let state: ThermalPressure
+    let chip: String
+    var isActive = false
+    @StateObject private var hover = HoverState()
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var raisedLabel: String {
+        switch state {
+        case .warm: return "Heat raised"
+        case .high: return "Heat high"
+        case .critical: return "Heat critical"
+        case .normal, .unknown: return ""
+        }
+    }
+
+    var body: some View {
+        Group {
+            if state.isElevated {
+                StatusChip(
+                    text: raisedLabel,
+                    systemImage: state == .warm ? "thermometer.medium" : "exclamationmark.triangle.fill",
+                    hue: Theme.thermalHue(state) ?? .amber,
+                    isActive: isActive
+                )
+                .help("Heat pressure: \(state.rawValue.lowercased())")
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("macOS heat pressure \(state.rawValue.lowercased())")
+            } else {
+                let lit = hover.hovering || isActive
+                Text(chip.isEmpty ? "Pressure \(state.rawValue.lowercased())" : chip)
+                    .font(TypeRamp.body)
+                    .foregroundStyle(lit ? Color.primary : Theme.mutedText(scheme))
+                    .background {
+                        RoundedRectangle(cornerRadius: Metrics.controlRadius, style: .continuous)
+                            .fill(lit ? Theme.hoverFill(scheme) : Color.clear)
+                            .padding(.horizontal, -6)
+                            .padding(.vertical, -2)
+                    }
+                    .contentShape(Rectangle())
+                    .onHover { hover.hovering = $0 }
+                    .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: lit)
+                    .help("Heat pressure: \(state.rawValue.lowercased())")
+                    .accessibilityLabel("\(chip), macOS heat pressure \(state.rawValue.lowercased())")
+            }
+        }
     }
 }
 
 private struct Segmented<Value: Hashable>: View {
     @Binding var selection: Value
-    let options: [(String, Value)]
-    var compact = false
+    let options: [(String, Value, String?)]
     @Namespace private var thumbNamespace
     @Environment(\.colorScheme) private var scheme
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let outerRadius = compact ? Metrics.controlRadius : Metrics.cardRadius
-        let innerRadius = max(4, outerRadius - Metrics.segmentPadding)
         let thumbDepth = Theme.thumbElevation(scheme, displayScale: displayScale)
-        HStack(spacing: 1) {
-            ForEach(options, id: \.0) { title, value in
-                let selected = selection == value
-                Button {
-                    withAnimation(reduceMotion ? Motion.reducedFade : Motion.segment) {
-                        selection = value
-                    }
-                } label: {
-                    Text(title)
-                        .font(TypeRamp.caption.weight(selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? Color.primary : Theme.mutedText(scheme))
-                        .padding(.horizontal, compact ? 6 : 8)
-                        .frame(height: compact ? 18 : 20)
-                        .background {
-                            if selected {
-                                let thumbShape = RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
-                                thumbShape
-                                    .fill(Theme.segmentThumb(scheme))
-                                    .overlay(thumbShape.strokeBorder(thumbDepth.ring, lineWidth: thumbDepth.ringWidth))
-                                    .shadow(color: thumbDepth.tightShadow, radius: thumbDepth.tightRadius, x: 0, y: thumbDepth.tightY)
-                                    .shadow(color: thumbDepth.ambientShadow, radius: thumbDepth.ambientRadius, x: 0, y: thumbDepth.ambientY)
-                                    .matchedGeometryEffect(id: "thumb", in: thumbNamespace)
-                            }
-                        }
-                        .contentShape(Rectangle())
+        HStack(spacing: 0) {
+            ForEach(options, id: \.0) { title, value, helpText in
+                SegmentOption(
+                    title: title,
+                    helpText: helpText,
+                    selected: selection == value,
+                    thumbDepth: thumbDepth,
+                    thumbNamespace: thumbNamespace
+                ) {
+                    guard selection != value else { return }
+                    selection = value
                 }
-                .buttonStyle(PressButtonStyle(pressedScale: 0.96))
-                .focusable(false)
-                .focusEffectDisabled()
-                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
         .padding(Metrics.segmentPadding)
-        .background(Theme.segmentTrack(scheme),
-                    in: RoundedRectangle(cornerRadius: outerRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: outerRadius, style: .continuous)
-                .strokeBorder(Theme.cardBorder(scheme), lineWidth: Theme.hairline(displayScale))
-        )
         .fixedSize()
+        // Only the thumb animates. The content that the selection drives sets its own motion.
+        .animation(reduceMotion ? Motion.reducedFade : Motion.segment, value: selection)
+    }
+}
+
+/// Makes a segmented control one Tab stop. The arrow keys move the selection with no animation.
+private struct SegmentedKeyboardControl<Value: Hashable>: ViewModifier {
+    let title: String
+    @Binding var selection: Value
+    let options: [Value]
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(.focusEffect, RoundedRectangle(cornerRadius: Metrics.controlRadius, style: .continuous))
+            .focusable(true, interactions: .activate)
+            .onMoveCommand { direction in
+                switch direction {
+                case .left: move(by: -1)
+                case .right: move(by: 1)
+                default: break
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(title)
+    }
+
+    private func move(by offset: Int) {
+        guard let index = options.firstIndex(of: selection), options.indices.contains(index + offset) else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { selection = options[index + offset] }
+    }
+}
+
+private struct SegmentOption: View {
+    let title: String
+    let helpText: String?
+    let selected: Bool
+    let thumbDepth: SurfaceElevation
+    let thumbNamespace: Namespace.ID
+    let action: () -> Void
+    @StateObject private var hover = HoverState()
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let button = Button {
+            guard !selected else { return }
+            action()
+        } label: {
+            Text(title)
+                .font(TypeRamp.caption)
+                .foregroundStyle(selected || hover.hovering ? Color.primary : Theme.mutedText(scheme))
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background {
+                    if selected {
+                        let thumbShape = RoundedRectangle(cornerRadius: Metrics.controlRadius, style: .continuous)
+                        thumbShape
+                            .fill(Theme.segmentThumb(scheme))
+                            .overlay(thumbShape.strokeBorder(thumbDepth.ring, lineWidth: thumbDepth.ringWidth))
+                            // Under Reduce Motion each thumb has its own ID, so it fades and does not slide.
+                            .matchedGeometryEffect(id: reduceMotion ? title : "thumb", in: thumbNamespace)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+
+        Group {
+            if selected {
+                button.buttonStyle(.plain)
+            } else {
+                button.buttonStyle(PressButtonStyle(pressedScale: 0.97))
+            }
+        }
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hover.hovering = $0 }
+        .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: hover.hovering)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(helpText ?? title)
+    }
+}
+
+private struct InlineEllipsisLabel: View {
+    let rowHovered: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Image(systemName: "ellipsis")
+            .font(IconSize.inline)
+            .foregroundStyle(rowHovered ? Color.primary : Theme.mutedText(scheme))
+            .frame(width: 24, height: 24)
+            .background(
+                rowHovered ? Theme.hoverFill(scheme) : Color.clear,
+                in: RoundedRectangle(cornerRadius: Metrics.controlRadius, style: .continuous)
+            )
+            .frame(width: 26, height: 28)
+            .contentShape(Rectangle())
     }
 }
 
@@ -1134,110 +2006,151 @@ private struct SurfaceCard: ViewModifier {
         content
             .background(hovered ? Theme.cardHover(scheme) : Theme.card(scheme), in: shape)
             .overlay(shape.strokeBorder(elevation.ring, lineWidth: elevation.ringWidth))
-            .shadow(color: elevation.tightShadow, radius: elevation.tightRadius, x: 0, y: elevation.tightY)
-            .shadow(color: elevation.ambientShadow, radius: elevation.ambientRadius, x: 0, y: elevation.ambientY)
     }
 }
 
-private struct BannerRow: View {
-    let tone: BannerTone
-    let text: String
-    var onHoverChanged: ((Bool) -> Void)? = nil
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.displayScale) private var displayScale
-
-    private var symbol: String {
-        switch tone {
-        case .warning: return "exclamationmark.triangle.fill"
-        case .success: return "checkmark.circle.fill"
-        case .info: return "info.circle"
-        }
-    }
-
-    private var iconTint: Color {
-        switch tone {
-        case .warning: return Theme.amber(scheme)
-        case .success: return Theme.emerald(scheme)
-        case .info: return Theme.mutedText(scheme)
-        }
-    }
-
-    private var borderTint: Color {
-        switch tone {
-        case .warning: return Theme.warningBorder(scheme)
-        case .success: return Theme.successBorder(scheme)
-        case .info: return Theme.cardBorder(scheme)
-        }
-    }
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Metrics.cardRadius, style: .continuous)
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: symbol)
-                .font(IconSize.inline)
-                .foregroundStyle(iconTint)
-            Text(text)
-                .foregroundStyle(.primary)
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .font(TypeRamp.body)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.card(scheme), in: shape)
-        .overlay(shape.strokeBorder(borderTint, lineWidth: Theme.hairline(displayScale)))
-        .onHover { onHoverChanged?($0) }
-    }
-}
-
-private struct CopyFooterMenu: View {
+private struct CopyFooterControl: View {
     let copyState: CopyState
     let tint: Color
     let label: String
     let disabled: Bool
+    let externalPressed: Bool
     let onSelect: (ExportFormat) -> Void
-    @StateObject private var hover = HoverState()
+    let onHoverChanged: (Bool) -> Void
+    @StateObject private var primaryHover = HoverState()
+    @StateObject private var chevronHover = HoverState()
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var splitActive: Bool {
+        !disabled && (primaryHover.hovering || chevronHover.hovering || externalPressed)
+    }
+
     var body: some View {
-        Menu {
-            Button("Copy Compact JSON (AI / Small Models)") { onSelect(.compact) }
-            Button("Copy Redacted JSON (No PIDs)") { onSelect(.redacted) }
-            Divider()
-            Button("Copy Full JSON + History") { onSelect(.full) }
-        } label: {
-            ZStack {
-                swapIcon("doc.on.doc", active: copyState == .idle,
-                         color: disabled ? Theme.disabledText(scheme) : tint)
-                swapIcon("checkmark", active: copyState == .copied, color: tint)
-                swapIcon("exclamationmark.triangle", active: copyState == .failed, color: tint)
+        let leftShape = UnevenRoundedRectangle(
+            topLeadingRadius: Metrics.controlRadius,
+            bottomLeadingRadius: Metrics.controlRadius,
+            bottomTrailingRadius: 0,
+            topTrailingRadius: 0,
+            style: .continuous
+        )
+        let rightShape = UnevenRoundedRectangle(
+            topLeadingRadius: 0,
+            bottomLeadingRadius: 0,
+            bottomTrailingRadius: Metrics.controlRadius,
+            topTrailingRadius: Metrics.controlRadius,
+            style: .continuous
+        )
+
+        HStack(spacing: 0) {
+            Button {
+                onSelect(.compact)
+            } label: {
+                HStack(spacing: 4) {
+                    ZStack {
+                        swapIcon("doc.on.doc", active: copyState == .idle,
+                                 color: disabled ? Theme.disabledText(scheme) : tint)
+                        swapIcon("checkmark", active: copyState == .copied, color: tint)
+                        swapIcon("exclamationmark.triangle", active: copyState == .failed, color: tint)
+                    }
+                    .frame(width: 14, height: 14)
+                    Text(copyState == .copied ? "Copied" : "Copy")
+                        .font(TypeRamp.caption)
+                        .foregroundStyle(disabled ? Theme.disabledText(scheme) : tint)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.horizontal, 7)
+                .frame(height: 28)
+                .background(primaryBackground, in: leftShape)
+                .contentShape(Rectangle())
             }
-            .frame(width: 28, height: 28)
-            .background(hover.hovering && !disabled ? Theme.hoverFill(scheme) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: Metrics.controlRadius, style: .continuous))
-            .padding(.horizontal, 2)
-            .frame(width: 32, height: 28)
-            .contentShape(Rectangle())
+            .buttonStyle(PressButtonStyle(pressedScale: 0.97))
+            .focusable(false)
+            .focusEffectDisabled()
+            .disabled(disabled)
+            .onHover { hovering in
+                primaryHover.hovering = hovering
+                onHoverChanged(hovering || chevronHover.hovering)
+            }
+            .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: splitActive)
+            .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: primaryHover.hovering)
+            .contextMenu {
+                Button("Copy compact JSON (⌘C)") { onSelect(.compact) }
+                Button("Copy redacted JSON (⇧⌘C)") { onSelect(.redacted) }
+                Divider()
+                Button("Copy JSON with history") { onSelect(.full) }
+            }
+            .accessibilityLabel(label)
+            .help(copyState == .idle ? "Copy compact JSON (⌘C)" : label)
+
+            Rectangle()
+                .fill(Theme.divider(scheme))
+                .frame(width: Theme.hairline(displayScale), height: 14)
+                .opacity(splitActive ? 1 : 0)
+                .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: splitActive)
+                .allowsHitTesting(false)
+
+            Menu {
+                Button("Copy compact JSON (⌘C)") { onSelect(.compact) }
+                Button("Copy redacted JSON (⇧⌘C)") { onSelect(.redacted) }
+                Divider()
+                Button("Copy JSON with history") { onSelect(.full) }
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(IconSize.disclosure)
+                    .foregroundStyle(
+                        disabled
+                            ? Theme.disabledText(scheme)
+                            : (chevronHover.hovering ? Color.primary : Theme.mutedText(scheme))
+                    )
+                    .frame(width: 16, height: 28)
+                    .background(chevronBackground, in: rightShape)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.button)
+            .buttonStyle(PressButtonStyle(pressedScale: 0.97))
+            .menuIndicator(.hidden)
+            .disabled(disabled)
+            .frame(width: 16, height: 28)
+            .focusable(false)
+            .focusEffectDisabled()
+            .onHover { hovering in
+                chevronHover.hovering = hovering
+                onHoverChanged(hovering || primaryHover.hovering)
+            }
+            .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: splitActive)
+            .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: chevronHover.hovering)
+            .accessibilityLabel("More copy formats")
+            .help("More copy formats (⇧⌘C redacted)")
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .disabled(disabled)
-        .frame(width: 32, height: 28)
-        .focusEffectDisabled()
-        .onHover { hover.hovering = $0 }
-        .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: hover.hovering)
-        .accessibilityLabel(label)
-        .help("Copy compact, redacted, or full JSON (⌘C)")
+        .padding(.leading, 2)
+        .padding(.trailing, 4)
+    }
+
+    private var primaryBackground: Color {
+        guard !disabled else { return .clear }
+        if externalPressed { return Theme.pressFill(scheme) }
+        if primaryHover.hovering { return Theme.hoverFill(scheme) }
+        if splitActive { return Theme.hoverFill(scheme).opacity(0.45) }
+        return .clear
+    }
+
+    private var chevronBackground: Color {
+        guard !disabled else { return .clear }
+        if chevronHover.hovering { return Theme.hoverFill(scheme) }
+        if splitActive { return Theme.hoverFill(scheme).opacity(0.45) }
+        return .clear
     }
 
     private func swapIcon(_ symbol: String, active: Bool, color: Color) -> some View {
         Image(systemName: symbol)
+            .font(IconSize.inline)
             .foregroundStyle(color)
             .opacity(active ? 1 : 0)
-            .scaleEffect(active || reduceMotion ? 1.0 : 0.3)
-            .blur(radius: active || reduceMotion ? 0 : 3)
+            .scaleEffect(active || reduceMotion ? 1.0 : 0.90)
+            .blur(radius: active || reduceMotion ? 0 : 2.0)
             .animation(reduceMotion ? Motion.reducedFade : Motion.iconSwap, value: active)
     }
 }
@@ -1245,29 +2158,32 @@ private struct CopyFooterMenu: View {
 private struct FooterIconSurface: View {
     let symbol: String
     let tint: Color
+    var isActive = false
     @StateObject private var hover = HoverState()
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let lit = hover.hovering || isActive
         Image(systemName: symbol)
-            .foregroundStyle(hover.hovering ? Color.primary : tint)
+            .foregroundStyle(lit ? Color.primary : tint)
             .frame(width: 28, height: 28)
-            .background(hover.hovering ? Theme.hoverFill(scheme) : Color.clear,
+            .background(lit ? Theme.hoverFill(scheme) : Color.clear,
                         in: RoundedRectangle(cornerRadius: Metrics.controlRadius, style: .continuous))
             .padding(.horizontal, 2)
             .frame(width: 32, height: 28)
             .contentShape(Rectangle())
             .onHover { hover.hovering = $0 }
-            .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: hover.hovering)
+            .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: lit)
     }
 }
 
 private struct FooterButton: View {
     let symbol: String
+    var title: String? = nil
     let tint: Color
     var hoverTint: Color? = nil
-    var rotationDegrees: Double = 0
+    var isActive = false
     var externalPressed = false
     let label: String
     var disabled = false
@@ -1280,239 +2196,548 @@ private struct FooterButton: View {
         let resolvedTint: Color = {
             if disabled { return Theme.disabledText(scheme) }
             if hover.hovering, let hoverTint { return hoverTint }
-            return hover.hovering ? Color.primary : tint
+            return (hover.hovering || isActive) ? Color.primary : tint
+        }()
+        let resolvedBackground: Color = {
+            guard !disabled else { return .clear }
+            if externalPressed { return Theme.pressFill(scheme) }
+            if hover.hovering || isActive { return Theme.hoverFill(scheme) }
+            return .clear
         }()
         Button(action: action) {
-            Image(systemName: symbol)
-                .foregroundStyle(resolvedTint)
-                .rotationEffect(.degrees(reduceMotion ? 0 : rotationDegrees))
-                .animation(reduceMotion ? nil : Motion.segment, value: rotationDegrees)
-                .frame(width: 28, height: 28)
-                .background((hover.hovering || externalPressed) && !disabled ? Theme.hoverFill(scheme) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: Metrics.controlRadius, style: .continuous))
-                .scaleEffect(externalPressed && !reduceMotion ? 0.96 : 1.0)
-                .animation(reduceMotion ? Motion.reducedFade : Motion.press, value: externalPressed)
-                .padding(.horizontal, 2)
-                .frame(width: 32, height: 28)
-                .contentShape(Rectangle())
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(IconSize.inline)
+                if let title {
+                    Text(title)
+                        .font(TypeRamp.caption)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .foregroundStyle(resolvedTint)
+            .padding(.horizontal, title == nil ? 0 : 7)
+            .frame(minWidth: title == nil ? 28 : nil, minHeight: 28, maxHeight: 28)
+            .background(resolvedBackground,
+                        in: RoundedRectangle(cornerRadius: Metrics.controlRadius, style: .continuous))
+            .padding(.horizontal, 2)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(PressButtonStyle(pressedScale: 0.96))
+        .buttonStyle(PressButtonStyle(pressedScale: 0.97))
         .focusable(false)
         .focusEffectDisabled()
         .disabled(disabled)
         .onHover { hover.hovering = $0 }
-        .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: hover.hovering)
+        .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: hover.hovering || isActive)
         .accessibilityLabel(label)
         .help(label)
     }
 }
 
-private enum RowIcon {
-    case app(String)
-    case tool
-    case system
-}
-
-private struct UsageRow<Trailing: View>: View {
-    let iconKind: RowIcon
-    let name: String
-    let subtitle: String?
-    let fraction: Double
-    let value: Double
-    let barTint: Color
-    let valueTint: Color
-    let emphasized: Bool
-    let dimmed: Bool
-    var nudgeTrailingOnHover = false
-    let onTap: (() -> Void)?
-    @ViewBuilder let trailing: () -> Trailing
-    @StateObject private var hover = HoverState()
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        let interactive = onTap != nil || Trailing.self != EmptyView.self
-        let roundedPct = Int(value.rounded())
-        let rowContent = HStack(spacing: 8) {
-            icon.frame(width: 18, height: 18)
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text(name)
-                    .font(TypeRamp.body.weight(emphasized ? .medium : .regular))
-                    .foregroundStyle(dimmed ? Theme.mutedText(scheme) : Color.primary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if let subtitle {
-                    Text(subtitle)
-                        .font(TypeRamp.caption)
-                        .foregroundStyle(Theme.mutedText(scheme))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-            }
-            Spacer(minLength: 6)
-            UsageBar(
-                fraction: fraction,
-                tint: dimmed ? Theme.neutralBar(scheme) : barTint,
-                hovered: hover.hovering && interactive
-            )
-            .frame(width: 54)
-            Text("\(roundedPct)%")
-                .font(TypeRamp.mono)
-                .foregroundStyle(valueTint)
-                .contentTransition(.numericText(value: Double(roundedPct)))
-                .animation(reduceMotion ? nil : Motion.number, value: roundedPct)
-                .frame(width: 40, alignment: .trailing)
-            ZStack {
-                Color.clear
-                trailing()
-                    .offset(x: nudgeTrailingOnHover && hover.hovering && !reduceMotion ? 2 : 0)
-                    .animation(reduceMotion ? nil : Motion.hover, value: hover.hovering)
-            }
-            .frame(width: 22, height: 22)
-            .foregroundStyle(hover.hovering ? Color.primary : Theme.mutedText(scheme))
-        }
-        .padding(.horizontal, Metrics.rowBleed)
-        .padding(.vertical, 6)
-        .frame(height: Metrics.rowHeight)
-        .background(hover.hovering && interactive ? Theme.rowHover(scheme) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: Metrics.controlRadius, style: .continuous))
-        .contentShape(Rectangle())
-        .onHover { hover.hovering = $0 }
-
-        if let onTap {
-            Button(action: onTap) { rowContent }
-                .buttonStyle(PressButtonStyle(pressedScale: 0.99))
-                .focusable(false)
-                .focusEffectDisabled()
-        } else {
-            rowContent
-        }
-    }
-
-    @ViewBuilder
-    private var icon: some View {
-        switch iconKind {
-        case .app(let path):
-            Image(nsImage: IconCache.icon(forFile: path))
-                .resizable()
-                .saturation(dimmed ? 0.35 : 1.0)
-                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .strokeBorder(Theme.imageOutline(scheme), lineWidth: Theme.hairline(displayScale))
-                )
-        case .tool:
-            Image(systemName: "terminal")
-                .font(IconSize.badge)
-                .foregroundStyle(Theme.mutedText(scheme))
-                .frame(width: 18, height: 18)
-                .background(Theme.popoverWell(scheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-        case .system:
-            Image(systemName: "cpu")
-                .font(IconSize.badge)
-                .foregroundStyle(Theme.mutedText(scheme))
-                .frame(width: 18, height: 18)
-                .background(Theme.popoverWell(scheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-        }
-    }
-}
-
-private struct SensorCell: View {
+struct SensorCell: View {
     let label: String
     let uppercase: Bool
-    let icon: String?
+    var charging = false
     let value: String?
+    let isNumeric: Bool
     let detail: String?
     let scale: HeatScale?
     let reading: Double?
+    var isActive = false
     @StateObject private var hover = HoverState()
+    @Environment(\.isControlPressed) private var isPressed
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let band = scale.flatMap { s in reading.map { s.band(for: $0) } }
-        let bandColor: Color = {
-            guard let band else { return Theme.mutedText(scheme) }
+        let elevatedBand: (name: String, color: Color)? = {
+            guard let band else { return nil }
             switch band.tone {
-            case .high: return Theme.coral(scheme)
-            case .mid: return Theme.amber(scheme)
-            case .low: return Theme.mutedText(scheme)
+            case .high: return (band.name, Theme.coral(scheme))
+            case .mid: return (band.name, Theme.mutedText(scheme))
+            case .low: return nil
             }
+        }()
+        let backgroundFill: Color = {
+            if isPressed { return Theme.pressFill(scheme) }
+            if hover.hovering || isActive { return Theme.cardHover(scheme) }
+            return .clear
         }()
 
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text(label)
                     .font(TypeRamp.caption.weight(.medium))
                     .tracking(uppercase ? 0.25 : 0)
-                    .foregroundStyle(Theme.mutedText(scheme))
+                    .foregroundStyle(hover.hovering || isActive ? Color.primary : Theme.mutedText(scheme))
                     .lineLimit(1)
-                if let icon {
-                    Image(systemName: icon)
+                Spacer(minLength: 4)
+                if let elevatedBand {
+                    Text(elevatedBand.name)
+                        .font(TypeRamp.caption)
+                        .foregroundStyle(elevatedBand.color)
+                        .lineLimit(1)
+                        .fixedSize()
+                } else if hover.hovering || isActive {
+                    Image(systemName: "info.circle")
                         .font(IconSize.micro)
-                        .foregroundStyle(Theme.amber(scheme))
+                        .foregroundStyle(Theme.mutedText(scheme).opacity(isActive ? 0.85 : 0.55))
                 }
-                Spacer(minLength: 2)
             }
             HStack(alignment: .lastTextBaseline, spacing: 4) {
                 if let value {
-                    Text(value)
-                        .font(TypeRamp.value)
-                        .tracking(TypeRamp.valueTracking)
-                        .monospacedDigit()
-                        .foregroundStyle(.primary)
-                        .contentTransition(.numericText(value: reading ?? 0))
-                        .animation(reduceMotion ? nil : Motion.number, value: value)
+                    if isNumeric {
+                        Text(value)
+                            .font(TypeRamp.value)
+                            .tracking(TypeRamp.valueTracking)
+                            .monospacedDigit()
+                            .foregroundStyle(.primary)
+                    } else {
+                        Text(value)
+                            .font(TypeRamp.statusValue)
+                            .tracking(TypeRamp.statusValueTracking)
+                            .foregroundStyle(.primary)
+                    }
                     if let detail {
                         Text(detail)
-                            .font(TypeRamp.monoSmall)
+                            .font(TypeRamp.readoutSmall)
                             .foregroundStyle(Theme.mutedText(scheme))
-                            .contentTransition(.numericText())
-                            .animation(reduceMotion ? nil : Motion.number, value: detail)
                     }
                 } else {
                     Text("Unavailable")
-                        .font(TypeRamp.body)
+                        .font(TypeRamp.statusValue)
+                        .tracking(TypeRamp.statusValueTracking)
                         .foregroundStyle(Theme.mutedText(scheme))
+                }
+                if charging {
+                    Image(systemName: "bolt.fill")
+                        .font(IconSize.micro)
+                        .foregroundStyle(Theme.mutedText(scheme))
+                        .accessibilityLabel("Charging")
                 }
             }
             .lineLimit(1)
-            .minimumScaleFactor(0.8)
+            .minimumScaleFactor(0.85)
             .frame(height: 22, alignment: .leading)
-
-            Text(band?.name ?? " ")
-                .font(TypeRamp.caption.weight(band?.tone == .high ? .medium : .regular))
-                .foregroundStyle(bandColor)
-                .lineLimit(1)
         }
+        .scaleEffect(isPressed && !reduceMotion ? 0.98 : 1.0)
+        .animation(reduceMotion ? Motion.reducedFade : Motion.press, value: isPressed)
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(hover.hovering ? Theme.cardHover(scheme) : Color.clear)
+        .background(backgroundFill, in: Rectangle())
         .contentShape(Rectangle())
         .onHover { hover.hovering = $0 }
-        .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: hover.hovering)
     }
 }
 
-private struct UsageBar: View {
-    let fraction: Double
-    let tint: Color
-    var hovered = false
+// MARK: AI Agent Optimization & Guardrail Popover
+
+private struct AgentAdvisorPopover: View {
+    let report: AgentOptimizationReport
+    let workerNames: [String]
+    let isThrottled: Bool
+    let canThrottle: Bool
+    let onThrottleToggle: () -> Void
+    let onCopySnippet: (String) -> Void
+
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
-        let clamped = max(0, min(1, fraction))
-        ZStack(alignment: .leading) {
-            Capsule().fill(hovered ? Theme.trackOnHover(scheme) : Theme.track(scheme))
+        let primaryMetrics = Array(report.metrics.filter {
+            $0.label == "CPU avg" || $0.label == "Memory" || $0.label == "Safe cap"
+        }.prefix(3))
+        let procMetric = report.metrics.first { $0.label == "Processes" }
+        let diskMetric = report.metrics.first { $0.label == "Disk I/O" }
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(report.agentName)
+                    .font(TypeRamp.popoverTitle)
+                    .tracking(TypeRamp.popoverTitleTracking)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 6)
+                Text(isThrottled ? "E-cores" : report.kind.rawValue)
+                    .font(TypeRamp.caption.weight(.medium))
+                    .foregroundStyle(isThrottled ? Theme.emerald(scheme) : Theme.mutedText(scheme))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        (isThrottled ? Theme.wash(.emerald, scheme) : Theme.popoverWell(scheme)),
+                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    )
+            }
+
+            HStack(spacing: 6) {
+                ForEach(primaryMetrics) { metric in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(metric.label == "CPU avg" ? "CPU" : (metric.label == "Safe cap" ? "Worker cap" : metric.label))
+                            .font(TypeRamp.caption)
+                            .foregroundStyle(Theme.mutedText(scheme))
+                        Text(metric.value)
+                            .font(TypeRamp.readoutSmall)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(
+                        Theme.popoverWell(scheme),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                if let procMetric {
+                    infoRow("Processes", value: procMetric.value)
+                }
+                if let diskMetric {
+                    infoRow("Disk I/O", value: diskMetric.value)
+                }
+                let conciseWorkers = shortenedWorkers(workerNames, agentName: report.agentName)
+                if !conciseWorkers.isEmpty {
+                    infoRow("Workers", value: conciseWorkers.joined(separator: ", "))
+                }
+            }
+
             Rectangle()
-                .fill(tint)
-                .scaleEffect(x: clamped, y: 1, anchor: .leading)
-                .animation(reduceMotion ? Motion.reducedFade : Motion.meter, value: clamped)
+                .fill(Theme.divider(scheme))
+                .frame(height: Theme.hairline(displayScale))
+
+            HStack(spacing: 8) {
+                if canThrottle {
+                    Button(action: onThrottleToggle) {
+                        HStack(spacing: 5) {
+                            Image(systemName: isThrottled ? "bolt.fill" : "leaf.fill")
+                                .font(IconSize.micro)
+                            Text(isThrottled ? "Restore speed" : "Shift to E-cores")
+                                .font(TypeRamp.caption.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(isThrottled ? Color.primary : Theme.emerald(scheme))
+                        .padding(.horizontal, 10)
+                        .frame(height: 26)
+                        .background(
+                            (isThrottled ? Theme.hoverFill(scheme) : Theme.wash(.emerald, scheme)),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(
+                                    isThrottled ? Theme.cardBorder(scheme) : Theme.emerald(scheme).opacity(0.32),
+                                    lineWidth: Theme.hairline(displayScale)
+                                )
+                        )
+                    }
+                    .buttonStyle(PressButtonStyle(pressedScale: 0.97))
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    onCopySnippet(report.guardrailSnippet)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "doc.on.doc")
+                            .font(IconSize.micro)
+                        Text("Copy config")
+                            .font(TypeRamp.caption.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+                    .background(
+                        Theme.hoverFill(scheme),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Theme.cardBorder(scheme), lineWidth: Theme.hairline(displayScale))
+                    )
+                }
+                .buttonStyle(PressButtonStyle(pressedScale: 0.97))
+            }
         }
-        .frame(height: 5)
-        .clipShape(Capsule())
+        .padding(14)
+        .popoverOverflow(width: 288)
+    }
+
+    private func infoRow(_ label: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(TypeRamp.caption)
+                .foregroundStyle(Theme.mutedText(scheme))
+                .fixedSize()
+            Spacer(minLength: 6)
+            Text(value)
+                .font(TypeRamp.readoutSmall)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
+    private func shortenedWorkers(_ names: [String], agentName: String) -> [String] {
+        let prefix = agentName + " "
+        var seen: Set<String> = []
+        var out: [String] = []
+        for raw in names {
+            var trimmed = raw.hasPrefix(prefix) ? String(raw.dropFirst(prefix.count)) : raw
+            if trimmed == "Helper (Renderer)" { trimmed = "Renderer" }
+            else if trimmed == "Helper (GPU)" { trimmed = "GPU" }
+            else if trimmed == "Helper (Plugin)" { trimmed = "Plugin" }
+            if seen.insert(trimmed).inserted {
+                out.append(trimmed)
+                if out.count == 3 { break }
+            }
+        }
+        return out
+    }
+}
+
+// MARK: Per-App / Browser Workload Inspector Popover (Concise Signal Rows, Zero Clutter)
+
+private struct WorkloadInspectorPopover: View {
+    let report: WorkloadReport
+    let isThrottled: Bool
+    let canThrottle: Bool
+    let onThrottleToggle: () -> Void
+    let onCopyPID: (Int32) -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        let elevatedSignals = report.extraMetrics.filter { $0.label != "Processes" }
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(report.name)
+                    .font(TypeRamp.popoverTitle)
+                    .tracking(TypeRamp.popoverTitleTracking)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 6)
+                if isThrottled {
+                    Text("E-cores")
+                        .font(TypeRamp.caption.weight(.medium))
+                        .foregroundStyle(Theme.emerald(scheme))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Theme.wash(.emerald, scheme),
+                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        )
+                }
+            }
+
+            HStack(spacing: 6) {
+                ForEach(report.metrics) { metric in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(metric.label)
+                            .font(TypeRamp.caption)
+                            .foregroundStyle(Theme.mutedText(scheme))
+                        Text(metric.value)
+                            .font(TypeRamp.readoutSmall)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(
+                        Theme.popoverWell(scheme),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                }
+            }
+
+            if !report.subsystems.isEmpty {
+                // All lines use one row, or all use two rows, so no number is cut off.
+                ViewThatFits(in: .horizontal) {
+                    subsystemList(AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 10)), wide: true)
+                    subsystemList(AnyLayout(VStackLayout(alignment: .leading, spacing: 1)), wide: false)
+                }
+            }
+
+            if !elevatedSignals.isEmpty {
+                HStack(spacing: 10) {
+                    ForEach(elevatedSignals.prefix(3)) { metric in
+                        HStack(spacing: 4) {
+                            Text(metric.label)
+                                .font(TypeRamp.caption)
+                                .foregroundStyle(Theme.mutedText(scheme))
+                            Text(metric.value)
+                                .font(TypeRamp.readoutSmall)
+                                .foregroundStyle(.primary)
+                        }
+                        .lineLimit(1)
+                    }
+                }
+            }
+
+            if let tip = report.browserTip {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(tip)
+                        .font(TypeRamp.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                    if let secondary = report.secondaryTip {
+                        Text(secondary)
+                            .font(TypeRamp.caption)
+                            .foregroundStyle(Theme.mutedText(scheme))
+                    }
+                }
+                .lineLimit(2)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    Theme.popoverWell(scheme),
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+            }
+
+            if canThrottle || report.hotPID != nil {
+                Rectangle()
+                    .fill(Theme.divider(scheme))
+                    .frame(height: Theme.hairline(displayScale))
+
+                HStack(spacing: 8) {
+                    if canThrottle {
+                        Button(action: onThrottleToggle) {
+                            HStack(spacing: 5) {
+                                Image(systemName: isThrottled ? "bolt.fill" : "leaf.fill")
+                                    .font(IconSize.micro)
+                                Text(isThrottled ? "Restore speed" : "Shift to E-cores")
+                                    .font(TypeRamp.caption.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(isThrottled ? Color.primary : Theme.emerald(scheme))
+                            .padding(.horizontal, 10)
+                            .frame(height: 26)
+                            .background(
+                                (isThrottled ? Theme.hoverFill(scheme) : Theme.wash(.emerald, scheme)),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(
+                                        isThrottled ? Theme.cardBorder(scheme) : Theme.emerald(scheme).opacity(0.32),
+                                        lineWidth: Theme.hairline(displayScale)
+                                    )
+                            )
+                        }
+                        .buttonStyle(PressButtonStyle(pressedScale: 0.97))
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if let hotPID = report.hotPID {
+                        Button {
+                            onCopyPID(hotPID)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.on.doc")
+                                    .font(IconSize.micro)
+                                Text("Copy PID \(String(hotPID))")
+                                    .font(TypeRamp.caption.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 26)
+                            .background(
+                                Theme.hoverFill(scheme),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Theme.cardBorder(scheme), lineWidth: Theme.hairline(displayScale))
+                            )
+                        }
+                        .buttonStyle(PressButtonStyle(pressedScale: 0.97))
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .popoverOverflow(width: 296)
+    }
+
+    private func subsystemList(_ layout: AnyLayout, wide: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(report.subsystems.prefix(4)) { sub in
+                layout {
+                    Text("\(sub.role.rawValue) (\(sub.processCount))")
+                        .font(TypeRamp.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                    if wide { Spacer(minLength: 0) }
+                    Text(subsystemStatText(sub))
+                        .font(TypeRamp.readoutSmall)
+                        .foregroundStyle(Theme.mutedText(scheme))
+                }
+                .lineLimit(1)
+            }
+        }
+    }
+
+    private func subsystemStatText(_ sub: WorkloadSubsystem) -> String {
+        var parts: [String] = []
+        if sub.gpuPercent >= 1.0 { parts.append("\(Int(sub.gpuPercent.rounded()))% GPU") }
+        if sub.cpu >= 0.5 { parts.append("\(Int(sub.cpu.rounded()))% CPU") }
+        if sub.memoryMB >= 1024 {
+            parts.append(String(format: "%.1f GB", Double(sub.memoryMB) / 1024.0))
+        } else if sub.memoryMB > 0 {
+            parts.append("\(sub.memoryMB) MB")
+        }
+        return parts.isEmpty ? "Idle" : parts.joined(separator: " · ")
+    }
+}
+
+@MainActor
+private final class StaleAgeBox: ObservableObject {
+    @Published var age: Int?
+}
+
+/// Shows sample age only once a reading is stale.
+/// It sleeps until the stale threshold, so a fresh panel runs no per-second timer.
+/// It uses `@StateObject`, like the rest of the app, not the `@State` macro.
+private struct StaleBadge: View {
+    let sampleDate: Date
+    @StateObject private var box = StaleAgeBox()
+    @Environment(\.colorScheme) private var scheme
+
+    private static let staleAfter: TimeInterval = 15
+
+    var body: some View {
+        // A zero-size anchor keeps the view non-empty, so `.task` runs while the chip is hidden.
+        HStack(spacing: 0) {
+            Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
+            if let age = box.age {
+                StatusChip(text: "\(age)s old", systemImage: "clock", hue: .amber)
+                    .accessibilityLabel("Reading is \(age) seconds old")
+                    .explainer(Explain.freshness(age: age, sampleDate: sampleDate), id: .freshness, pressedScale: 0.97)
+            }
+        }
+        .task(id: sampleDate) {
+            box.age = nil
+            let wait = Self.staleAfter - Date().timeIntervalSince(sampleDate)
+            if wait > 0 {
+                try? await Task.sleep(for: .seconds(wait))
+            }
+            // Ticks once per second only while the reading stays stale.
+            while !Task.isCancelled {
+                box.age = max(0, Int(Date().timeIntervalSince(sampleDate)))
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
     }
 }

@@ -8,13 +8,22 @@ public struct ProcessTreeNode: Equatable, Hashable, Sendable {
     public let pgid: Int32
     public let birth: UInt64
     public let applicationPath: String?
+    public let inCompanionContainer: Bool
 
-    public init(pid: Int32, ppid: Int32, pgid: Int32 = 0, birth: UInt64, applicationPath: String? = nil) {
+    public init(
+        pid: Int32,
+        ppid: Int32,
+        pgid: Int32 = 0,
+        birth: UInt64,
+        applicationPath: String? = nil,
+        inCompanionContainer: Bool = false
+    ) {
         self.pid = pid
         self.ppid = ppid
         self.pgid = pgid
         self.birth = birth
         self.applicationPath = applicationPath
+        self.inCompanionContainer = inCompanionContainer
     }
 }
 
@@ -41,7 +50,7 @@ public enum PauseOutcome: Equatable, Sendable {
 }
 
 public enum TeardownOutcome: Equatable, Sendable {
-    case completed(stoppedCount: Int, remainingCount: Int)
+    case completed(stoppedCount: Int, remainingCount: Int, respawnedLaunchdLabels: [String] = [])
     case stillOpen
     case busy
     case cancelled
@@ -49,20 +58,33 @@ public enum TeardownOutcome: Equatable, Sendable {
 
 /// Narrow OS adapter seam behind ProcessController. Two adapters: LiveProcessAdapter and FakeProcessAdapter.
 public protocol ProcessAdapter: Sendable {
-    func captureUserTree(targetBundle: String?) async -> [ProcessTreeNode]
+    func captureUserTree(targetBundle: String?, bundleIdentifier: String?) async -> [ProcessTreeNode]
     func isAlive(pid: Int32, birth: UInt64) -> Bool
     func signal(pid: Int32, birth: UInt64, signal: Int32) -> SignalOutcome
+    func setBackgroundThrottle(pid: Int32, birth: UInt64, enabled: Bool) -> SignalOutcome
+    func userLaunchdLabelsByPID() async -> [Int32: String]
+    func bootoutUserLaunchAgent(label: String) async -> Bool
     func selfPID() -> Int32
     func selfPGID() -> Int32
     func sleep(milliseconds: Int) async
 }
 
+public extension ProcessAdapter {
+    func captureUserTree(targetBundle: String?) async -> [ProcessTreeNode] {
+        await captureUserTree(targetBundle: targetBundle, bundleIdentifier: nil)
+    }
+
+    func userLaunchdLabelsByPID() async -> [Int32: String] { [:] }
+    func bootoutUserLaunchAgent(label: String) async -> Bool { false }
+    func setBackgroundThrottle(pid: Int32, birth: UInt64, enabled: Bool) -> SignalOutcome { .failed }
+}
+
 public struct LiveProcessAdapter: ProcessAdapter {
     public init() {}
 
-    public func captureUserTree(targetBundle: String?) async -> [ProcessTreeNode] {
+    public func captureUserTree(targetBundle: String?, bundleIdentifier: String? = nil) async -> [ProcessTreeNode] {
         await Task.detached(priority: .userInitiated) {
-            Self.captureSync(targetBundle: targetBundle)
+            Self.captureSync(targetBundle: targetBundle, bundleIdentifier: bundleIdentifier)
         }.value
     }
 
@@ -77,6 +99,32 @@ public struct LiveProcessAdapter: ProcessAdapter {
         return .failed
     }
 
+    public func setBackgroundThrottle(pid: Int32, birth: UInt64, enabled: Bool) -> SignalOutcome {
+        let result = hw_set_background_verified(pid, birth, enabled ? 1 : 0)
+        if result == 1 { return .sent }
+        if result == 0 { return .gone }
+        return .failed
+    }
+
+    /// Reads only PID and job label from `launchctl list` (never reads command arguments or plists).
+    public func userLaunchdLabelsByPID() async -> [Int32: String] {
+        await Task.detached(priority: .userInitiated) {
+            guard let output = Self.runLaunchctl(arguments: ["list"], timeoutSeconds: 1.5) else {
+                return [:]
+            }
+            return Self.parseLaunchctlList(output)
+        }.value
+    }
+
+    /// Cleanly unloads a same-user non-Apple LaunchAgent in `gui/<uid>` without root.
+    public func bootoutUserLaunchAgent(label: String) async -> Bool {
+        guard Self.isSafeUserLaunchdLabel(label) else { return false }
+        let uid = getuid()
+        return await Task.detached(priority: .userInitiated) {
+            Self.runLaunchctlExitCode(arguments: ["bootout", "gui/\(uid)/\(label)"], timeoutSeconds: 2.0) == 0
+        }.value
+    }
+
     public func selfPID() -> Int32 {
         ProcessInfo.processInfo.processIdentifier
     }
@@ -89,21 +137,29 @@ public struct LiveProcessAdapter: ProcessAdapter {
         try? await Task.sleep(for: .milliseconds(milliseconds))
     }
 
-    private static func captureSync(targetBundle: String?) -> [ProcessTreeNode] {
+    /// Synchronous tree read for callers that have no async context.
+    static func captureSync(targetBundle: String?, bundleIdentifier: String?) -> [ProcessTreeNode] {
         var pointer: UnsafeMutablePointer<HWProcessNode>?
         let count = hw_user_process_tree(&pointer)
         guard count >= 0, let pointer else { return [] }
         defer { hw_free_tree(pointer) }
         var buffer = [CChar](repeating: 0, count: 4096)
+        let needsPaths = targetBundle != nil || bundleIdentifier != nil
+        let homeDir = NSHomeDirectory()
         return (0..<Int(count)).map { index in
             let entry = pointer[index]
             var appPath: String?
-            if let targetBundle {
+            var inCompanion = false
+            if needsPaths {
                 let len = hw_process_path(entry.pid, &buffer, UInt32(buffer.count))
                 if len > 0 {
                     let path = String(decoding: buffer.prefix(Int(len)).map(UInt8.init(bitPattern:)), as: UTF8.self)
-                    if let rawApp = SamplingCatalog.applicationPath(for: path) {
+                    if let targetBundle, let rawApp = SamplingCatalog.applicationPath(for: path) {
                         appPath = rawApp == targetBundle ? rawApp : canonicalPath(URL(fileURLWithPath: rawApp))
+                    }
+                    if let bundleIdentifier,
+                       Self.isExecutableInCompanionContainer(path, bundleIdentifier: bundleIdentifier, homeDirectory: homeDir) {
+                        inCompanion = true
                     }
                 }
             }
@@ -112,13 +168,161 @@ public struct LiveProcessAdapter: ProcessAdapter {
                 ppid: entry.ppid,
                 pgid: entry.pgid,
                 birth: entry.birth,
-                applicationPath: appPath
+                applicationPath: appPath,
+                inCompanionContainer: inCompanion
             )
         }
     }
 
+    public static func isExecutableInCompanionContainer(
+        _ executablePath: String,
+        bundleIdentifier: String,
+        homeDirectory: String
+    ) -> Bool {
+        guard !bundleIdentifier.isEmpty,
+              bundleIdentifier.contains("."),
+              !bundleIdentifier.contains("/"),
+              !bundleIdentifier.contains(".."),
+              !homeDirectory.isEmpty else { return false }
+        let appSupport = "\(homeDirectory)/Library/Application Support/\(bundleIdentifier)/"
+        if executablePath.hasPrefix(appSupport) { return true }
+        let caches = "\(homeDirectory)/Library/Caches/\(bundleIdentifier)/"
+        return executablePath.hasPrefix(caches)
+    }
+
+    public static func isSafeUserLaunchdLabel(_ label: String) -> Bool {
+        guard !label.isEmpty,
+              !label.hasPrefix("com.apple."),
+              !label.hasPrefix("application."),
+              !label.contains("/"),
+              !label.contains(".."),
+              !label.contains(where: \.isWhitespace) else { return false }
+        return true
+    }
+
+    public static func parseLaunchctlList(_ output: String) -> [Int32: String] {
+        var result: [Int32: String] = [:]
+        for line in output.split(whereSeparator: \.isNewline) {
+            let parts = line.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+            guard parts.count == 3, let pid = Int32(parts[0]), pid > 1 else { continue }
+            let label = String(parts[2])
+            if isSafeUserLaunchdLabel(label) {
+                result[pid] = label
+            }
+        }
+        return result
+    }
+
+    private static func runLaunchctl(arguments: [String], timeoutSeconds: Double) -> String? {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        task.arguments = arguments
+        task.environment = ["LC_ALL": "C", "PATH": "/usr/bin:/bin"]
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+        } catch {
+            try? pipe.fileHandleForReading.close()
+            try? pipe.fileHandleForWriting.close()
+            return nil
+        }
+        try? pipe.fileHandleForWriting.close()
+        let fd = pipe.fileHandleForReading.fileDescriptor
+        defer { try? pipe.fileHandleForReading.close() }
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) >= 0 else {
+            if task.isRunning { kill(task.processIdentifier, SIGKILL) }
+            task.waitUntilExit()
+            return nil
+        }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let deadline = MonotonicClock.nowSeconds() + timeoutSeconds
+        var reachedEnd = false
+        while MonotonicClock.nowSeconds() < deadline {
+            let count = read(fd, &buffer, buffer.count)
+            if count > 0 {
+                data.append(contentsOf: buffer.prefix(count))
+                if data.count > 524_288 { break }
+            } else if count == 0 {
+                reachedEnd = true
+                if !task.isRunning { break }
+                Thread.sleep(forTimeInterval: 0.005)
+            } else if errno == EAGAIN || errno == EINTR {
+                var event = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                _ = poll(&event, 1, 20)
+            } else { break }
+        }
+        guard reachedEnd, !task.isRunning else {
+            if task.isRunning { kill(task.processIdentifier, SIGKILL) }
+            task.waitUntilExit()
+            return nil
+        }
+        task.waitUntilExit()
+        guard task.terminationStatus == 0 else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func runLaunchctlExitCode(arguments: [String], timeoutSeconds: Double) -> Int32 {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        task.arguments = arguments
+        task.environment = ["LC_ALL": "C", "PATH": "/usr/bin:/bin"]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+        } catch {
+            return -1
+        }
+        let deadline = MonotonicClock.nowSeconds() + timeoutSeconds
+        while task.isRunning && MonotonicClock.nowSeconds() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        if task.isRunning {
+            kill(task.processIdentifier, SIGKILL)
+            task.waitUntilExit()
+            return -1
+        }
+        task.waitUntilExit()
+        return task.terminationStatus
+    }
+
     public static func canonicalPath(_ url: URL) -> String {
         url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+}
+
+/// The process tree one action touches: roots, the verified main process, and the app bundle.
+public struct ProcessScope: Equatable, Sendable {
+    public let roots: Set<Int32>
+    public let explicitTargets: Set<ProcessTarget>
+    public let bundlePath: String?
+    public let bundleIdentifier: String?
+
+    /// Helpers belong to the scope only when it names an app bundle.
+    public var includesBundleHelpers: Bool { bundlePath != nil }
+
+    public init(_ control: ContributorControl) {
+        let primary = control.primaryPID.map { ProcessTarget(pid: $0, birth: control.primaryBSDBirth) }
+        self.init(
+            roots: control.rootPIDs.isEmpty ? Set(primary.map { [$0.pid] } ?? []) : Set(control.rootPIDs),
+            primary: primary,
+            applicationPath: control.primaryApplicationPath
+        )
+    }
+
+    public init(root: ProcessTarget, applicationPath: String? = nil) {
+        self.init(roots: [root.pid], primary: root, applicationPath: applicationPath)
+    }
+
+    private init(roots: Set<Int32>, primary: ProcessTarget?, applicationPath: String?) {
+        self.roots = roots
+        // A zero birth stamp cannot prove identity, so the scope skips that target.
+        explicitTargets = Set([primary].compactMap { $0 }.filter { $0.birth != 0 })
+        bundlePath = applicationPath.map { LiveProcessAdapter.canonicalPath(URL(fileURLWithPath: $0)) }
+        bundleIdentifier = bundlePath.flatMap { Bundle(url: URL(fileURLWithPath: $0))?.bundleIdentifier }
     }
 }
 
@@ -128,6 +332,8 @@ public actor ProcessController {
     private let adapter: any ProcessAdapter
     private var activeTask: Task<TeardownOutcome, Never>?
     private var activeID: UUID?
+    private var manuallyThrottled: Set<ProcessTarget> = []
+    private var autoThrottled: Set<ProcessTarget> = []
 
     public init(adapter: any ProcessAdapter = LiveProcessAdapter()) {
         self.adapter = adapter
@@ -135,16 +341,35 @@ public actor ProcessController {
 
     public var isBusy: Bool { activeTask != nil }
 
-    public nonisolated func canSignal(pid: Int32, birth: UInt64, isOwnUser: Bool, isSystem: Bool) -> Bool {
-        pid > 1 && birth != 0 && isOwnUser && !isSystem && pid != adapter.selfPID()
+    /// Returns live PIDs currently shifted to Efficiency cores by HeatWatch (manual or automatic).
+    public func throttledPIDs() -> Set<Int32> {
+        pruneDeadThrottled()
+        var pids = Set<Int32>()
+        for target in manuallyThrottled { pids.insert(target.pid) }
+        for target in autoThrottled { pids.insert(target.pid) }
+        return pids
+    }
+
+    public func isPIDThrottled(_ pid: Int32) -> Bool {
+        pruneDeadThrottled()
+        return manuallyThrottled.contains { $0.pid == pid } || autoThrottled.contains { $0.pid == pid }
+    }
+
+    private func pruneDeadThrottled() {
+        manuallyThrottled = manuallyThrottled.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
+        autoThrottled = autoThrottled.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
     }
 
     public func previewDescendants(
         roots: Set<Int32>,
         bundlePath: String?,
+        bundleIdentifier: String? = nil,
         includeBundleHelpers: Bool
     ) async -> [ProcessTarget] {
-        let nodes = await adapter.captureUserTree(targetBundle: includeBundleHelpers ? bundlePath : nil)
+        let nodes = await adapter.captureUserTree(
+            targetBundle: includeBundleHelpers ? bundlePath : nil,
+            bundleIdentifier: includeBundleHelpers ? bundleIdentifier : nil
+        )
         return Self.terminationTargets(
             roots: roots,
             bundlePath: bundlePath,
@@ -207,18 +432,122 @@ public actor ProcessController {
         return adapter.isAlive(pid: root.pid, birth: root.birth) ? .failed : .alreadyExited
     }
 
-    /// Graceful SIGCONT+SIGTERM stop across a CLI process tree, escalating leftover children after root exits.
-    public func stopProcessTree(root: ProcessTarget) async -> TeardownOutcome {
+    /// Shifts a process tree and its bundle helpers onto Efficiency cores + background I/O (PRIO_DARWIN_BG).
+    public func throttleTree(_ scope: ProcessScope, automatic: Bool = false) async -> PauseOutcome {
+        var tracked = await captureTargets(in: scope, ownedPGIDs: scope.roots).union(scope.explicitTargets)
+        var applied = shiftToEfficiencyCores(tracked, automatic: automatic)
+
+        // Rescan once to catch child workers spawned right as we throttled.
+        let ownedPGIDs = scope.roots.union(tracked.map(\.pid))
+        let late = await captureTargets(in: scope, ownedPGIDs: ownedPGIDs).subtracting(tracked)
+        applied += shiftToEfficiencyCores(late, automatic: automatic)
+        tracked.formUnion(late)
+
+        pruneDeadThrottled()
+        return outcome(changed: applied, targets: tracked)
+    }
+
+    /// Restores normal scheduling priority for a previously throttled process tree.
+    public func unthrottleTree(_ scope: ProcessScope, onlyAutomatic: Bool = false) async -> PauseOutcome {
+        let targets = await captureTargets(in: scope, ownedPGIDs: scope.roots).union(scope.explicitTargets)
+        let restored = restoreSpeed(targets, onlyAutomatic: onlyAutomatic)
+        pruneDeadThrottled()
+        return outcome(changed: restored, targets: targets)
+    }
+
+    /// Restores all tracked throttled targets (either auto-throttled only, or all on clean exit).
+    /// A target that macOS refuses stays tracked, so a later call can retry it.
+    @discardableResult
+    public func restoreAllThrottled(onlyAutomatic: Bool = false) async -> Int {
+        pruneDeadThrottled()
+        return restoreSpeed(
+            onlyAutomatic ? autoThrottled : manuallyThrottled.union(autoThrottled),
+            onlyAutomatic: onlyAutomatic
+        )
+    }
+
+    /// Count of live processes that an automatic throttle still holds on Efficiency cores.
+    public var automaticThrottleCount: Int {
+        pruneDeadThrottled()
+        return autoThrottled.count
+    }
+
+    private func captureTargets(in scope: ProcessScope, ownedPGIDs: Set<Int32>) async -> Set<ProcessTarget> {
+        let nodes = await adapter.captureUserTree(
+            targetBundle: scope.bundlePath,
+            bundleIdentifier: scope.bundleIdentifier
+        )
+        return Set(Self.terminationTargets(
+            roots: scope.roots,
+            bundlePath: scope.bundlePath,
+            includeBundleHelpers: scope.includesBundleHelpers,
+            in: nodes,
+            includeRoots: true,
+            excludedPGID: adapter.selfPGID(),
+            extraOwnedPGIDs: ownedPGIDs
+        ))
+    }
+
+    private func shiftToEfficiencyCores(_ targets: Set<ProcessTarget>, automatic: Bool) -> Int {
+        var applied = 0
+        for target in targets
+        where adapter.setBackgroundThrottle(pid: target.pid, birth: target.birth, enabled: true) == .sent {
+            applied += 1
+            if !automatic {
+                autoThrottled.remove(target)
+                manuallyThrottled.insert(target)
+            } else if !manuallyThrottled.contains(target) {
+                autoThrottled.insert(target)
+            }
+        }
+        return applied
+    }
+
+    private func restoreSpeed(_ targets: Set<ProcessTarget>, onlyAutomatic: Bool) -> Int {
+        var restored = 0
+        for target in targets where !(onlyAutomatic && manuallyThrottled.contains(target)) {
+            switch adapter.setBackgroundThrottle(pid: target.pid, birth: target.birth, enabled: false) {
+            case .sent: restored += 1
+            case .gone: break
+            case .failed: continue
+            }
+            autoThrottled.remove(target)
+            manuallyThrottled.remove(target)
+        }
+        return restored
+    }
+
+    private func outcome(changed count: Int, targets: Set<ProcessTarget>) -> PauseOutcome {
+        if count > 0 { return .changed(count: count) }
+        return targets.contains { adapter.isAlive(pid: $0.pid, birth: $0.birth) } ? .failed : .alreadyExited
+    }
+
+    /// Graceful SIGCONT+SIGTERM stop across a CLI or helper-only process tree, escalating leftover children after root exits.
+    public func stopProcessTree(
+        root: ProcessTarget,
+        bundlePath: String? = nil,
+        bundleIdentifier: String? = nil,
+        includeBundleHelpers: Bool = false
+    ) async -> TeardownOutcome {
         guard activeTask == nil else { return .busy }
         return await runSingleFlight(cancelExisting: false) { [self] in
             let selfPGID = adapter.selfPGID()
-            let initialNodes = await adapter.captureUserTree(targetBundle: nil)
+            let initialNodes = await adapter.captureUserTree(
+                targetBundle: includeBundleHelpers ? bundlePath : nil,
+                bundleIdentifier: includeBundleHelpers ? bundleIdentifier : nil
+            )
             var tracked = Set(Self.terminationTargets(
-                roots: [root.pid], bundlePath: nil, includeBundleHelpers: false,
-                in: initialNodes, includeRoots: true, excludedPGID: selfPGID, extraOwnedPGIDs: [root.pid]
+                roots: [root.pid],
+                bundlePath: bundlePath,
+                includeBundleHelpers: includeBundleHelpers,
+                in: initialNodes,
+                includeRoots: true,
+                excludedPGID: selfPGID,
+                extraOwnedPGIDs: [root.pid]
             ))
             tracked.insert(root)
             var ownedPGIDs = Set(tracked.map(\.pid))
+            let launchdState = await bootoutLaunchAgents(for: tracked)
 
             for target in tracked {
                 _ = adapter.signal(pid: target.pid, birth: target.birth, signal: SIGCONT)
@@ -231,12 +560,15 @@ public actor ProcessController {
                 let anyAlive = tracked.contains { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
                 if !rootAlive && !anyAlive { break }
                 if tick % 3 == 2 {
-                    let freshNodes = await adapter.captureUserTree(targetBundle: nil)
+                    let freshNodes = await adapter.captureUserTree(
+                        targetBundle: includeBundleHelpers ? bundlePath : nil,
+                        bundleIdentifier: includeBundleHelpers ? bundleIdentifier : nil
+                    )
                     if Task.isCancelled { return .cancelled }
                     let fresh = Self.terminationTargets(
                         roots: rootAlive ? [root.pid] : [],
-                        bundlePath: nil,
-                        includeBundleHelpers: false,
+                        bundlePath: bundlePath,
+                        includeBundleHelpers: includeBundleHelpers,
                         in: freshNodes,
                         includeRoots: true,
                         excludedPGID: selfPGID,
@@ -259,31 +591,42 @@ public actor ProcessController {
             let childrenOnly = tracked.filter { $0 != root }
             let sweep = await gracefulThenForceSweep(
                 initialTargets: childrenOnly,
-                bundlePath: nil,
-                includeBundleHelpers: false,
+                bundlePath: bundlePath,
+                bundleIdentifier: bundleIdentifier,
+                includeBundleHelpers: includeBundleHelpers,
                 ownedPGIDs: ownedPGIDs,
-                graceMilliseconds: 300
+                graceMilliseconds: 300,
+                protectedLaunchdLabels: launchdState.failedLabels
             )
             if Task.isCancelled { return .cancelled }
             return .completed(
                 stoppedCount: max(childrenOnly.count, sweep.stopped),
-                remainingCount: sweep.remaining
+                remainingCount: sweep.remaining,
+                respawnedLaunchdLabels: sweep.respawnedLabels
             )
         }
     }
 
-    /// Graceful app Quit: lets the caller's AppKit terminate() close roots, then sweeps leftover helpers and children.
+    /// Graceful app Quit: unloads any user LaunchAgent backing the root, tries AppKit terminate(),
+    /// escalates windowless/accessory/background roots to SIGTERM if they linger, then sweeps leftover
+    /// helpers, nested `.app` helpers, bundle XPCs, and companion background daemons.
     public func quitAppTree(
         roots: Set<Int32>,
         bundlePath: String,
+        bundleIdentifier: String? = nil,
         includeBundleHelpers: Bool,
+        shouldEscalateRootsToSIGTERM: (@Sendable (Set<Int32>) async -> Bool)? = nil,
         onBeforeWait: @escaping @Sendable () async -> Bool,
+        onStillOpenAfterGrace: (@Sendable () async -> Void)? = nil,
         activeRootPIDs: @escaping @Sendable () async -> Set<Int32>
     ) async -> TeardownOutcome {
         guard activeTask == nil else { return .busy }
         return await runSingleFlight(cancelExisting: false) { [self] in
             let selfPGID = adapter.selfPGID()
-            let initialNodes = await adapter.captureUserTree(targetBundle: includeBundleHelpers ? bundlePath : nil)
+            let initialNodes = await adapter.captureUserTree(
+                targetBundle: includeBundleHelpers ? bundlePath : nil,
+                bundleIdentifier: includeBundleHelpers ? bundleIdentifier : nil
+            )
             let rootTargets = initialNodes
                 .filter { roots.contains($0.pid) }
                 .map { ProcessTarget(pid: $0.pid, birth: $0.birth) }
@@ -297,19 +640,46 @@ public actor ProcessController {
                 extraOwnedPGIDs: roots
             ))
             var ownedPGIDs = roots.union(tracked.map(\.pid))
+            let rootLaunchd = await bootoutLaunchAgents(for: Set(rootTargets))
 
-            for target in rootTargets {
+            for target in rootTargets where adapter.isAlive(pid: target.pid, birth: target.birth) {
                 _ = adapter.signal(pid: target.pid, birth: target.birth, signal: SIGCONT)
             }
-            guard await onBeforeWait() else { return .stillOpen }
+            let accepted = await onBeforeWait()
+            if !accepted {
+                for target in rootTargets where adapter.isAlive(pid: target.pid, birth: target.birth) {
+                    _ = adapter.signal(pid: target.pid, birth: target.birth, signal: SIGTERM)
+                }
+            }
 
-            for tick in 0..<75 {
+            var escalatedRoots = !accepted
+            var nudgedRegularApp = false
+
+            for tick in 0..<40 {
                 if Task.isCancelled { return .cancelled }
                 let stillLiveRoots = await activeRootPIDs()
                 let kernelDead = !rootTargets.isEmpty && rootTargets.allSatisfy { !adapter.isAlive(pid: $0.pid, birth: $0.birth) }
                 if stillLiveRoots.isEmpty || kernelDead { break }
+
+                if tick == 9 {
+                    let canSIGTERM = await shouldEscalateRootsToSIGTERM?(stillLiveRoots) ?? false
+                    if canSIGTERM && !escalatedRoots {
+                        escalatedRoots = true
+                        for target in rootTargets where adapter.isAlive(pid: target.pid, birth: target.birth) {
+                            _ = adapter.signal(pid: target.pid, birth: target.birth, signal: SIGCONT)
+                            _ = adapter.signal(pid: target.pid, birth: target.birth, signal: SIGTERM)
+                        }
+                    } else if !nudgedRegularApp {
+                        nudgedRegularApp = true
+                        await onStillOpenAfterGrace?()
+                    }
+                }
+
                 if tick % 3 == 2 {
-                    let freshNodes = await adapter.captureUserTree(targetBundle: includeBundleHelpers ? bundlePath : nil)
+                    let freshNodes = await adapter.captureUserTree(
+                        targetBundle: includeBundleHelpers ? bundlePath : nil,
+                        bundleIdentifier: includeBundleHelpers ? bundleIdentifier : nil
+                    )
                     if Task.isCancelled { return .cancelled }
                     let fresh = Self.terminationTargets(
                         roots: stillLiveRoots,
@@ -339,26 +709,37 @@ public actor ProcessController {
             let sweep = await gracefulThenForceSweep(
                 initialTargets: tracked,
                 bundlePath: bundlePath,
+                bundleIdentifier: bundleIdentifier,
                 includeBundleHelpers: includeBundleHelpers,
                 ownedPGIDs: ownedPGIDs,
-                graceMilliseconds: 600
+                graceMilliseconds: 500,
+                protectedLaunchdLabels: rootLaunchd.failedLabels
             )
             if Task.isCancelled { return .cancelled }
-            return .completed(stoppedCount: sweep.stopped, remainingCount: sweep.remaining)
+            return .completed(
+                stoppedCount: sweep.stopped,
+                remainingCount: sweep.remaining,
+                respawnedLaunchdLabels: sweep.respawnedLabels
+            )
         }
     }
 
-    /// Force teardown: atomically cancels any in-flight graceful operation and runs freeze -> rescan -> SIGKILL waves.
+    /// Force teardown: atomically cancels any in-flight graceful operation, unloads same-user LaunchAgents
+    /// backing targeted PIDs, and runs freeze -> rescan -> SIGKILL waves with respawn detection.
     public func forceKillTree(
         roots: Set<Int32>,
         explicitTargets: Set<ProcessTarget> = [],
         bundlePath: String?,
+        bundleIdentifier: String? = nil,
         includeBundleHelpers: Bool,
         onForceTerminateRoots: (@Sendable () async -> Void)? = nil
     ) async -> TeardownOutcome {
         await runSingleFlight(cancelExisting: true) { [self] in
             let selfPGID = adapter.selfPGID()
-            let initialNodes = await adapter.captureUserTree(targetBundle: includeBundleHelpers ? bundlePath : nil)
+            let initialNodes = await adapter.captureUserTree(
+                targetBundle: includeBundleHelpers ? bundlePath : nil,
+                bundleIdentifier: includeBundleHelpers ? bundleIdentifier : nil
+            )
             var tracked = Set(Self.terminationTargets(
                 roots: roots,
                 bundlePath: bundlePath,
@@ -374,12 +755,18 @@ public actor ProcessController {
                 initialTargets: tracked,
                 roots: roots,
                 bundlePath: bundlePath,
+                bundleIdentifier: bundleIdentifier,
                 includeBundleHelpers: includeBundleHelpers,
                 ownedPGIDs: ownedPGIDs,
+                protectedLaunchdLabels: [],
                 onForceTerminateRoots: onForceTerminateRoots
             )
             if Task.isCancelled { return .cancelled }
-            return .completed(stoppedCount: result.killed.count, remainingCount: result.remaining)
+            return .completed(
+                stoppedCount: result.killed.count,
+                remainingCount: result.remaining,
+                respawnedLaunchdLabels: result.respawnedLabels
+            )
         }
     }
 
@@ -408,15 +795,49 @@ public actor ProcessController {
         return outcome
     }
 
-    // MARK: Multi-Wave Sweeps
+    // MARK: Multi-Wave Sweeps & LaunchAgent Handling
+
+    private func bootoutLaunchAgents(
+        for targets: Set<ProcessTarget>,
+        alreadyAttempted: Set<String> = []
+    ) async -> (attempted: Set<String>, failedLabels: Set<String>, bootedOutPIDs: Set<Int32>) {
+        guard !targets.isEmpty else { return (alreadyAttempted, [], []) }
+        let labelsByPID = await adapter.userLaunchdLabelsByPID()
+        guard !labelsByPID.isEmpty else { return (alreadyAttempted, [], []) }
+
+        var attempted = alreadyAttempted
+        var failed = Set<String>()
+        var bootedOutPIDs = Set<Int32>()
+
+        var pidsByLabel: [String: [Int32]] = [:]
+        for target in targets {
+            if let label = labelsByPID[target.pid] {
+                pidsByLabel[label, default: []].append(target.pid)
+            }
+        }
+        for (label, pids) in pidsByLabel.sorted(by: { $0.key < $1.key }) {
+            guard !attempted.contains(label) else { continue }
+            attempted.insert(label)
+            if await adapter.bootoutUserLaunchAgent(label: label) {
+                bootedOutPIDs.formUnion(pids)
+            } else {
+                failed.insert(label)
+            }
+        }
+        return (attempted, failed, bootedOutPIDs)
+    }
 
     private func scanTargets(
         roots: Set<Int32>,
         bundlePath: String?,
+        bundleIdentifier: String?,
         includeBundleHelpers: Bool,
         ownedPGIDs: Set<Int32>
     ) async -> [ProcessTarget] {
-        let nodes = await adapter.captureUserTree(targetBundle: includeBundleHelpers ? bundlePath : nil)
+        let nodes = await adapter.captureUserTree(
+            targetBundle: includeBundleHelpers ? bundlePath : nil,
+            bundleIdentifier: includeBundleHelpers ? bundleIdentifier : nil
+        )
         return Self.terminationTargets(
             roots: roots,
             bundlePath: bundlePath,
@@ -431,14 +852,24 @@ public actor ProcessController {
     private func gracefulThenForceSweep(
         initialTargets: Set<ProcessTarget>,
         bundlePath: String?,
+        bundleIdentifier: String?,
         includeBundleHelpers: Bool,
         ownedPGIDs initialPGIDs: Set<Int32>,
-        graceMilliseconds: Int
-    ) async -> (stopped: Int, remaining: Int) {
+        graceMilliseconds: Int,
+        protectedLaunchdLabels: Set<String>
+    ) async -> (stopped: Int, remaining: Int, respawnedLabels: [String]) {
         var tracked = initialTargets
         var ownedPGIDs = initialPGIDs
+        var protectedLabels = protectedLaunchdLabels
+        var attemptedLabels = protectedLaunchdLabels
 
-        let initialFresh = await scanTargets(roots: [], bundlePath: bundlePath, includeBundleHelpers: includeBundleHelpers, ownedPGIDs: ownedPGIDs)
+        let initialFresh = await scanTargets(
+            roots: [],
+            bundlePath: bundlePath,
+            bundleIdentifier: bundleIdentifier,
+            includeBundleHelpers: includeBundleHelpers,
+            ownedPGIDs: ownedPGIDs
+        )
         tracked.formUnion(initialFresh)
         ownedPGIDs.formUnion(initialFresh.map(\.pid))
 
@@ -446,17 +877,50 @@ public actor ProcessController {
         if !survivors.isEmpty && graceMilliseconds > 0 {
             let steps = max(1, graceMilliseconds / 150)
             for _ in 0..<steps where !survivors.isEmpty {
-                if Task.isCancelled { return (0, survivors.count) }
+                if Task.isCancelled { return (0, survivors.count, []) }
                 await adapter.sleep(milliseconds: 150)
-                let fresh = await scanTargets(roots: [], bundlePath: bundlePath, includeBundleHelpers: includeBundleHelpers, ownedPGIDs: ownedPGIDs)
+                let fresh = await scanTargets(
+                    roots: [],
+                    bundlePath: bundlePath,
+                    bundleIdentifier: bundleIdentifier,
+                    includeBundleHelpers: includeBundleHelpers,
+                    ownedPGIDs: ownedPGIDs
+                )
                 tracked.formUnion(fresh)
                 ownedPGIDs.formUnion(fresh.map(\.pid))
                 survivors = tracked.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
             }
         }
-        guard !survivors.isEmpty else { return (0, 0) }
+        if survivors.isEmpty {
+            if !protectedLabels.isEmpty && !Task.isCancelled {
+                await adapter.sleep(milliseconds: 350)
+                let lateFresh = await scanTargets(
+                    roots: [],
+                    bundlePath: bundlePath,
+                    bundleIdentifier: bundleIdentifier,
+                    includeBundleHelpers: includeBundleHelpers,
+                    ownedPGIDs: ownedPGIDs
+                )
+                tracked.formUnion(lateFresh)
+                let respawned = tracked.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
+                if !respawned.isEmpty {
+                    let finalLabels = await adapter.userLaunchdLabelsByPID()
+                    let labels = Set(respawned.compactMap { finalLabels[$0.pid] }).sorted()
+                    return (0, respawned.count, labels)
+                }
+            }
+            return (0, 0, [])
+        }
+
+        // Unload any same-user LaunchAgent backing surviving background helpers/daemons before signaling.
+        let bootout = await bootoutLaunchAgents(for: survivors, alreadyAttempted: attemptedLabels)
+        attemptedLabels = bootout.attempted
+        protectedLabels.formUnion(bootout.failedLabels)
 
         var signaled = Set<ProcessTarget>()
+        for target in survivors where bootout.bootedOutPIDs.contains(target.pid) {
+            signaled.insert(target)
+        }
         for target in survivors {
             _ = adapter.signal(pid: target.pid, birth: target.birth, signal: SIGCONT)
             if adapter.signal(pid: target.pid, birth: target.birth, signal: SIGTERM) == .sent {
@@ -464,9 +928,15 @@ public actor ProcessController {
             }
         }
         for _ in 0..<10 {
-            if Task.isCancelled { return (signaled.count, survivors.count) }
+            if Task.isCancelled { return (signaled.count, survivors.count, []) }
             await adapter.sleep(milliseconds: 150)
-            let fresh = await scanTargets(roots: [], bundlePath: bundlePath, includeBundleHelpers: includeBundleHelpers, ownedPGIDs: ownedPGIDs)
+            let fresh = await scanTargets(
+                roots: [],
+                bundlePath: bundlePath,
+                bundleIdentifier: bundleIdentifier,
+                includeBundleHelpers: includeBundleHelpers,
+                ownedPGIDs: ownedPGIDs
+            )
             tracked.formUnion(fresh)
             ownedPGIDs.formUnion(fresh.map(\.pid))
             survivors = tracked.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
@@ -478,15 +948,23 @@ public actor ProcessController {
                 initialTargets: survivors,
                 roots: [],
                 bundlePath: bundlePath,
+                bundleIdentifier: bundleIdentifier,
                 includeBundleHelpers: includeBundleHelpers,
                 ownedPGIDs: ownedPGIDs,
+                protectedLaunchdLabels: protectedLabels,
                 onForceTerminateRoots: nil
             )
-            return (signaled.union(forced.killed).count, forced.remaining)
+            return (signaled.union(forced.killed).count, forced.remaining, forced.respawnedLabels)
         }
 
-        await adapter.sleep(milliseconds: 150)
-        let lateFresh = await scanTargets(roots: [], bundlePath: bundlePath, includeBundleHelpers: includeBundleHelpers, ownedPGIDs: ownedPGIDs)
+        await adapter.sleep(milliseconds: 200)
+        let lateFresh = await scanTargets(
+            roots: [],
+            bundlePath: bundlePath,
+            bundleIdentifier: bundleIdentifier,
+            includeBundleHelpers: includeBundleHelpers,
+            ownedPGIDs: ownedPGIDs
+        )
         tracked.formUnion(lateFresh)
         ownedPGIDs.formUnion(lateFresh.map(\.pid))
         let late = tracked.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
@@ -495,45 +973,73 @@ public actor ProcessController {
                 initialTargets: late,
                 roots: [],
                 bundlePath: bundlePath,
+                bundleIdentifier: bundleIdentifier,
                 includeBundleHelpers: includeBundleHelpers,
                 ownedPGIDs: ownedPGIDs,
+                protectedLaunchdLabels: protectedLabels,
                 onForceTerminateRoots: nil
             )
-            return (signaled.union(forced.killed).count, forced.remaining)
+            return (signaled.union(forced.killed).count, forced.remaining, forced.respawnedLabels)
         }
-        return (signaled.count, 0)
+        return (signaled.count, 0, [])
     }
 
     private func runForceKillWaves(
         initialTargets: Set<ProcessTarget>,
         roots: Set<Int32>,
         bundlePath: String?,
+        bundleIdentifier: String?,
         includeBundleHelpers: Bool,
         ownedPGIDs initialPGIDs: Set<Int32>,
+        protectedLaunchdLabels: Set<String>,
         onForceTerminateRoots: (@Sendable () async -> Void)?
-    ) async -> (killed: Set<ProcessTarget>, remaining: Int) {
+    ) async -> (killed: Set<ProcessTarget>, remaining: Int, respawnedLabels: [String]) {
         var tracked = initialTargets
         var ownedPGIDs = initialPGIDs
         var killed = Set<ProcessTarget>()
+        var attemptedLabels = protectedLaunchdLabels
+        var protectedLabels = protectedLaunchdLabels
 
         for wave in 0..<3 {
             if Task.isCancelled { break }
             if wave > 0 {
                 await adapter.sleep(milliseconds: 150)
             }
-            let waveFresh = await scanTargets(roots: roots, bundlePath: bundlePath, includeBundleHelpers: includeBundleHelpers, ownedPGIDs: ownedPGIDs)
+            let waveFresh = await scanTargets(
+                roots: roots,
+                bundlePath: bundlePath,
+                bundleIdentifier: bundleIdentifier,
+                includeBundleHelpers: includeBundleHelpers,
+                ownedPGIDs: ownedPGIDs
+            )
             tracked.formUnion(waveFresh)
             ownedPGIDs.formUnion(waveFresh.map(\.pid))
             let alive = tracked.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
             if alive.isEmpty && wave > 0 { break }
-            for target in alive {
+
+            // Unload same-user LaunchAgents backing alive targets so launchd won't respawn them.
+            let bootout = await bootoutLaunchAgents(for: alive, alreadyAttempted: attemptedLabels)
+            attemptedLabels = bootout.attempted
+            protectedLabels.formUnion(bootout.failedLabels)
+            for target in alive where bootout.bootedOutPIDs.contains(target.pid) {
+                killed.insert(target)
+            }
+
+            let stillAlive = alive.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
+            for target in stillAlive {
                 _ = adapter.signal(pid: target.pid, birth: target.birth, signal: SIGSTOP)
             }
-            let postStopFresh = await scanTargets(roots: roots, bundlePath: bundlePath, includeBundleHelpers: includeBundleHelpers, ownedPGIDs: ownedPGIDs)
+            let postStopFresh = await scanTargets(
+                roots: roots,
+                bundlePath: bundlePath,
+                bundleIdentifier: bundleIdentifier,
+                includeBundleHelpers: includeBundleHelpers,
+                ownedPGIDs: ownedPGIDs
+            )
             tracked.formUnion(postStopFresh)
             ownedPGIDs.formUnion(postStopFresh.map(\.pid))
             let frozenAndLate = tracked.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
-            for target in frozenAndLate where !alive.contains(target) {
+            for target in frozenAndLate where !stillAlive.contains(target) {
                 _ = adapter.signal(pid: target.pid, birth: target.birth, signal: SIGSTOP)
             }
             if wave == 0, let onForceTerminateRoots {
@@ -551,10 +1057,25 @@ public actor ProcessController {
             if !tracked.contains(where: { adapter.isAlive(pid: $0.pid, birth: $0.birth) }) { break }
             await adapter.sleep(milliseconds: 100)
         }
-        let finalFresh = await scanTargets(roots: roots, bundlePath: bundlePath, includeBundleHelpers: includeBundleHelpers, ownedPGIDs: ownedPGIDs)
+        if !protectedLabels.isEmpty && !Task.isCancelled {
+            await adapter.sleep(milliseconds: 350)
+        }
+        let finalFresh = await scanTargets(
+            roots: roots,
+            bundlePath: bundlePath,
+            bundleIdentifier: bundleIdentifier,
+            includeBundleHelpers: includeBundleHelpers,
+            ownedPGIDs: ownedPGIDs
+        )
         tracked.formUnion(finalFresh)
-        let remaining = tracked.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }.count
-        return (killed, remaining)
+        let survivors = tracked.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
+        var respawnedLabels: [String] = []
+        if !survivors.isEmpty {
+            let finalLabels = await adapter.userLaunchdLabelsByPID()
+            let labels = Set(survivors.compactMap { finalLabels[$0.pid] })
+            respawnedLabels = labels.sorted()
+        }
+        return (killed, survivors.count, respawnedLabels)
     }
 
     // MARK: Fixed-Point Process-Tree Discovery
@@ -588,9 +1109,13 @@ public actor ProcessController {
         for pid in roots where pid > 1 {
             queue.append(pid)
         }
-        if includeBundleHelpers, let bundlePath {
-            for node in nodes where node.pid > 1 && node.applicationPath == bundlePath {
-                queue.append(node.pid)
+        if includeBundleHelpers {
+            for node in nodes where node.pid > 1 {
+                if let bundlePath, node.applicationPath == bundlePath {
+                    queue.append(node.pid)
+                } else if node.inCompanionContainer {
+                    queue.append(node.pid)
+                }
             }
         }
         for pgid in extraOwnedPGIDs where pgid > 1 && pgid != excludedPGID {

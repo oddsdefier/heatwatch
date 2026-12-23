@@ -48,6 +48,27 @@ heatwatch status --compact
 
 Pass `--redacted` to omit PIDs before sharing output. Check `orphans` for detached user processes such as `node`, test runners, or dev servers still burning CPU after an earlier session.
 
+### 4. Inspect running AI agents and recommended worker caps
+
+```sh
+heatwatch agents
+```
+
+Prints detected AI coding agents, AI IDEs, and local models with their process-tree CPU share, RAM footprint, child worker basenames, and per-agent `recommendedWorkers`.
+
+### 5. Supervise heavy commands with active thermal cruise control
+
+```sh
+heatwatch run --throttle-temp 78 --max-temp 88 -- swift build -c release
+```
+
+Shifts the child process tree onto Efficiency cores (`PRIO_DARWIN_BG`) above `--throttle-temp` without breaking network streams, pauses (`SIGSTOP`) above `--max-temp` or Critical pressure, and restores full speed once cool. Pass `--e-cores` to keep the command on Efficiency cores from launch.
+
+## Guardrail scripts
+
+- Claude Code `PreToolUse` Bash hook: `scripts/guardrails/heatwatch-claude-hook.sh`
+- Shell concurrency caps & `hwrun` helper: `scripts/guardrails/heatwatch-agent-env.sh`
+
 ## Safety and accuracy rules
 
 - Describe `likelyContributors` as inferred CPU and resource contributors, never proven causes.

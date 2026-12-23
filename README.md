@@ -29,20 +29,27 @@ open .build/HeatWatch.app
 
 Install Apple's Command Line Tools with `xcode-select --install` if needed. Check `swift --version` before running tests. Full Xcode is not required.
 
+To use Launch at login, copy the app to `~/Applications` first. Open that copy, then turn the setting on:
+
+```sh
+ditto .build/HeatWatch.app ~/Applications/HeatWatch.app
+open ~/Applications/HeatWatch.app
+```
+
 The build uses a local ad-hoc signature and is not notarized by Apple. There is no prebuilt downloadable release yet.
 
 ## What you see
 
 Click the menu-bar readout to open the panel.
 
-- The top section shows the CPU average in Celsius or Fahrenheit, the hottest core, the 1-minute temperature slope, system power in watts, macOS heat pressure, and memory pressure.
+- The top section shows the CPU average in Celsius or Fahrenheit, the average clock speed of active cores, the hottest core, the 1-minute temperature slope, system power in watts, macOS heat pressure, and memory pressure.
 - Clicking the CPU or GPU readout opens a list of live individual die sensors.
 - The trend card graphs in-memory CPU and GPU temperatures over the last 10 or 60 minutes.
 - The three sensor tiles show GPU temperature and driver utilization, battery temperature and charging state, and fan speed (reported as Stopped when 0 RPM, Fanless when `FNum` is 0, or Unavailable when missing).
-- The contributor list switches between three views. Apps groups bundle helpers with their owning app. Trees walks kernel parent PIDs (`ppid`) without reading command arguments to group CLI subprocesses such as `node`, `swift-frontend`, and `python3` under their launching terminal or IDE. Procs lists individual active PIDs with RAM footprint, disk I/O rate, sustained burn time, and detached background process flags.
-- The gear icon opens Preferences for temperature units, menu-bar style (Full, Compact, or Icon), sampling cadence (Smart, 5s, 2s, or 10s), chip-normalized CPU percentages, Launch at Login, and heat or runaway alerts.
+- The contributor list switches between four views. Apps groups bundle helpers with their owning app. Trees walks kernel parent PIDs (`ppid`) without reading command arguments to group CLI subprocesses such as `node`, `swift-frontend`, and `python3` under their launching terminal or IDE. Procs lists individual active PIDs with RAM footprint, disk I/O rate, sustained burn time, and detached background process flags. Agents (`⌘4`) separates detected AI coding agents, AI IDEs, and local model runtimes (such as Claude Code, Codex, Devin, Pi, Hermes, Grok Build, Antigravity, Cursor, and Ollama) together with their spawned worker subtrees, and opens an optimization and guardrail popover on click.
+- The gear icon opens Settings for temperature units, menu-bar style (Full, Compact, or Icon), sampling cadence (Smart, 5s, 2s, or 10s), chip-normalized CPU percentages, Launch at Login, heat or runaway alerts, and opt-in AI agent guardrails (auto-throttle hot agents to Efficiency cores and auto-pause detached workers).
 
-100% CPU means one full core unless you enable chip-normalized percentages in Preferences. HeatWatch groups browser helpers with their owning app and never guesses which tab caused activity.
+100% CPU means one full core unless you enable chip-normalized percentages in Settings. HeatWatch groups browser helpers with their owning app and never guesses which tab caused activity.
 
 ### Status labels
 
@@ -60,9 +67,9 @@ These bands give rough context and are not Apple safety limits. Warning and Crit
 
 For regular and user-installed menu-bar apps, the row menu offers Show, Hide, Quit, and Force Quit for one or all instances of that installation. Quit and Force Quit require confirmation with Cancel as the default button. Normal Quit lets the app show save prompts first, then stops leftover helper, child, and process-group stragglers after the app closes. Force Quit freezes the tree, rescans for late forks, and kills the app and all helpers immediately.
 
-For user-owned CLI and background processes, the row menu offers Pause tree (`SIGSTOP`), Resume tree (`SIGCONT`), Stop and children (`SIGTERM`), Force Stop and children (`SIGKILL`), Copy PID, and Reveal binary in Finder. Every signal checks the user ID, non-zombie status, and kernel process birth timestamp. HeatWatch never signals system processes or other users' processes.
+For user-owned CLI and background processes, the row menu offers Shift to E-cores (`PRIO_DARWIN_BG`, reversible without breaking active streams), Pause tree (`SIGSTOP`), Resume tree (`SIGCONT`), Stop tree (`SIGTERM`), Force Stop tree (`SIGKILL`), Copy PID, and Show in Finder. Every signal and priority change checks the user ID, non-zombie status, and kernel process birth timestamp. HeatWatch never signals system processes or other users' processes.
 
-## CLI and thermal gate
+## CLI, AI agent guardrails, and thermal gate
 
 HeatWatch includes a standalone CLI for shell scripts and coding agents. Each command prints compact JSON (about 55 to 140 tokens) and runs without a background daemon.
 
@@ -76,11 +83,17 @@ heatwatch budget
 # Print compact status JSON (add --redacted to omit PIDs, or --full for schema v1)
 heatwatch status --compact
 
+# Print detected AI agents, worker counts, memory footprint, and safe worker caps
+heatwatch agents
+
 # Wait until the Mac is below 85 C and within thermal budget
 heatwatch gate --max-temp 85 --wait --timeout 120
+
+# Supervise a heavy command with E-core throttling (>= 78 C) and cooldown pauses (>= 88 C)
+heatwatch run --throttle-temp 78 --max-temp 88 -- swift build -c release
 ```
 
-The `budget`, `status`, and `gate` commands return exit code `0` for full budget, `10` for reduced budget or an exceeded gate limit, `20` for cooldown, `30` for stop on critical pressure, `40` when sensors are unavailable, and `2` for invalid flags. A coding-agent skill lives at [`skills/heatwatch/SKILL.md`](skills/heatwatch/SKILL.md).
+The `budget`, `status`, `agents`, and `gate` commands return exit code `0` for full budget, `10` for reduced budget or an exceeded gate limit, `20` for cooldown, `30` for stop on critical pressure, `40` when sensors are unavailable, and `2` for invalid flags. A coding-agent skill lives at [`skills/heatwatch/SKILL.md`](skills/heatwatch/SKILL.md), and opt-in guardrail scripts live in [`scripts/guardrails/`](scripts/guardrails/).
 
 ## Privacy and sharing
 

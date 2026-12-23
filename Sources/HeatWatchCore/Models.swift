@@ -75,8 +75,131 @@ public struct SensorReading: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+/// Export-safe subsystem role inferred purely from executable basename and IOKit GPU client presence (never argv).
+public enum SubsystemRole: String, Codable, CaseIterable, Equatable, Sendable {
+    case gpuCompositor = "GPU / Metal"
+    case renderer = "Tab Renderers"
+    case plugin = "Plugins & Extensions"
+    case helper = "Background Helpers"
+    case worker = "Child Workers"
+    case main = "Main Process"
+
+    public static func classify(
+        processName: String,
+        ownerName: String,
+        hasGPUClient: Bool,
+        gpuPercent: Double
+    ) -> SubsystemRole {
+        let lower = processName.lowercased()
+        let ownerLower = ownerName.lowercased()
+        if lower.contains("(gpu)") || (hasGPUClient && lower != ownerLower) || (gpuPercent >= 1.0 && lower.contains("helper")) {
+            return .gpuCompositor
+        }
+        if lower.contains("renderer") || lower.contains("web content") || lower.contains("webcontent") {
+            return .renderer
+        }
+        if lower.contains("plugin") || lower.contains("alerts") || lower.contains("extension") {
+            return .plugin
+        }
+        if lower == ownerLower {
+            return hasGPUClient && gpuPercent >= 10.0 ? .gpuCompositor : .main
+        }
+        if lower.contains("helper") {
+            return .helper
+        }
+        return .worker
+    }
+}
+
+/// Export-safe subsystem rollup inside an app or process tree (e.g. Brave GPU helper vs 27 Tab Renderers).
+public struct WorkloadSubsystem: Codable, Identifiable, Equatable, Sendable {
+    public let role: SubsystemRole
+    public let processCount: Int
+    public let cpu: Double
+    public let gpuPercent: Double
+    public let memoryMB: Int
+    public let wakeupsPerSec: Double
+    public let diskWriteMBPerSec: Double
+    public var id: String { role.rawValue }
+
+    public init(
+        role: SubsystemRole,
+        processCount: Int,
+        cpu: Double,
+        gpuPercent: Double = 0,
+        memoryMB: Int = 0,
+        wakeupsPerSec: Double = 0,
+        diskWriteMBPerSec: Double = 0
+    ) {
+        self.role = role
+        self.processCount = processCount
+        self.cpu = cpu
+        self.gpuPercent = gpuPercent
+        self.memoryMB = memoryMB
+        self.wakeupsPerSec = wakeupsPerSec
+        self.diskWriteMBPerSec = diskWriteMBPerSec
+    }
+}
+
+/// Export-safe top helper process inside a contributor (no paths, args, or birth stamps).
+public struct WorkloadHelperSample: Codable, Identifiable, Equatable, Sendable {
+    public let pid: Int32
+    public let name: String
+    public let role: SubsystemRole
+    public let cpu: Double
+    public let gpuPercent: Double
+    public let memoryMB: Int
+    public let wakeupsPerSec: Double
+    public let hasGPUClient: Bool
+    public var id: Int32 { pid }
+
+    public init(
+        pid: Int32,
+        name: String,
+        role: SubsystemRole,
+        cpu: Double,
+        gpuPercent: Double = 0,
+        memoryMB: Int = 0,
+        wakeupsPerSec: Double = 0,
+        hasGPUClient: Bool = false
+    ) {
+        self.pid = pid
+        self.name = name
+        self.role = role
+        self.cpu = cpu
+        self.gpuPercent = gpuPercent
+        self.memoryMB = memoryMB
+        self.wakeupsPerSec = wakeupsPerSec
+        self.hasGPUClient = hasGPUClient
+    }
+}
+
+/// Export-safe subsystem and hottest-helper breakdown for one contributor.
+public struct ContributorWorkload: Codable, Equatable, Sendable {
+    public let subsystems: [WorkloadSubsystem]
+    public let topHelpers: [WorkloadHelperSample]
+
+    public init(subsystems: [WorkloadSubsystem], topHelpers: [WorkloadHelperSample]) {
+        self.subsystems = subsystems
+        self.topHelpers = topHelpers
+    }
+}
+
+/// CPU load of a contributor. Each rule has one owner here.
+public protocol CPULoad {
+    var cpu: Double { get }
+    var averageCPU: Double { get }
+}
+
+extension CPULoad {
+    /// The larger of live and average CPU. Use it for thresholds.
+    public var effectiveCPU: Double { max(averageCPU, cpu) }
+    /// The rolling average, or live CPU before an average exists. Use it for display.
+    public var averageOrLiveCPU: Double { averageCPU > 0 ? averageCPU : cpu }
+}
+
 /// Export-safe app or tree contributor. Contains no filesystem paths or kernel birth stamps.
-public struct Contributor: Codable, Identifiable, Equatable, Sendable {
+public struct Contributor: Codable, Identifiable, Equatable, Sendable, CPULoad {
     public let id: String
     public let name: String
     public let cpu: Double
@@ -85,6 +208,12 @@ public struct Contributor: Codable, Identifiable, Equatable, Sendable {
     public var memoryMB: Int
     public var diskMBPerSec: Double
     public var burnSeconds: Double
+    public var gpuPercent: Double
+    public var systemCPUPercent: Double
+    public var wakeupsPerSec: Double
+    public var pageinsPerSec: Double
+    public var diskReadMBPerSec: Double
+    public var diskWriteMBPerSec: Double
 
     public init(
         id: String,
@@ -94,7 +223,13 @@ public struct Contributor: Codable, Identifiable, Equatable, Sendable {
         processCount: Int,
         memoryMB: Int = 0,
         diskMBPerSec: Double = 0,
-        burnSeconds: Double = 0
+        burnSeconds: Double = 0,
+        gpuPercent: Double = 0,
+        systemCPUPercent: Double = 0,
+        wakeupsPerSec: Double = 0,
+        pageinsPerSec: Double = 0,
+        diskReadMBPerSec: Double = 0,
+        diskWriteMBPerSec: Double = 0
     ) {
         self.id = id
         self.name = name
@@ -104,6 +239,59 @@ public struct Contributor: Codable, Identifiable, Equatable, Sendable {
         self.memoryMB = memoryMB
         self.diskMBPerSec = diskMBPerSec
         self.burnSeconds = burnSeconds
+        self.gpuPercent = gpuPercent
+        self.systemCPUPercent = systemCPUPercent
+        self.wakeupsPerSec = wakeupsPerSec
+        self.pageinsPerSec = pageinsPerSec
+        self.diskReadMBPerSec = diskReadMBPerSec
+        self.diskWriteMBPerSec = diskWriteMBPerSec
+    }
+}
+
+/// Export-safe AI agent or local model rollup. Contains no filesystem paths, command arguments, or birth stamps.
+public struct AgentContributor: Codable, Identifiable, Equatable, Sendable, CPULoad {
+    public let id: String
+    public let name: String
+    public let kind: AgentKind
+    public let cpu: Double
+    public let averageCPU: Double
+    public let processCount: Int
+    public let workerNames: [String]
+    public var memoryMB: Int
+    public var diskMBPerSec: Double
+    public var burnSeconds: Double
+    public var gpuPercent: Double
+    public var wakeupsPerSec: Double
+    public var isOrphaned: Bool
+
+    public init(
+        id: String,
+        name: String,
+        kind: AgentKind,
+        cpu: Double,
+        averageCPU: Double,
+        processCount: Int,
+        workerNames: [String] = [],
+        memoryMB: Int = 0,
+        diskMBPerSec: Double = 0,
+        burnSeconds: Double = 0,
+        gpuPercent: Double = 0,
+        wakeupsPerSec: Double = 0,
+        isOrphaned: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.cpu = cpu
+        self.averageCPU = averageCPU
+        self.processCount = processCount
+        self.workerNames = workerNames
+        self.memoryMB = memoryMB
+        self.diskMBPerSec = diskMBPerSec
+        self.burnSeconds = burnSeconds
+        self.gpuPercent = gpuPercent
+        self.wakeupsPerSec = wakeupsPerSec
+        self.isOrphaned = isOrphaned
     }
 }
 
@@ -117,6 +305,13 @@ public struct ProcessReading: Codable, Identifiable, Equatable, Sendable {
     public var memoryMB: Int
     public var diskMBPerSec: Double
     public var burnSeconds: Double
+    public var gpuPercent: Double
+    public var hasGPUClient: Bool
+    public var systemCPUPercent: Double
+    public var wakeupsPerSec: Double
+    public var pageinsPerSec: Double
+    public var diskReadMBPerSec: Double
+    public var diskWriteMBPerSec: Double
     public var isOrphaned: Bool
     public var id: Int32 { pid }
 
@@ -129,6 +324,13 @@ public struct ProcessReading: Codable, Identifiable, Equatable, Sendable {
         memoryMB: Int = 0,
         diskMBPerSec: Double = 0,
         burnSeconds: Double = 0,
+        gpuPercent: Double = 0,
+        hasGPUClient: Bool = false,
+        systemCPUPercent: Double = 0,
+        wakeupsPerSec: Double = 0,
+        pageinsPerSec: Double = 0,
+        diskReadMBPerSec: Double = 0,
+        diskWriteMBPerSec: Double = 0,
         isOrphaned: Bool = false
     ) {
         self.pid = pid
@@ -139,11 +341,56 @@ public struct ProcessReading: Codable, Identifiable, Equatable, Sendable {
         self.memoryMB = memoryMB
         self.diskMBPerSec = diskMBPerSec
         self.burnSeconds = burnSeconds
+        self.gpuPercent = gpuPercent
+        self.hasGPUClient = hasGPUClient
+        self.systemCPUPercent = systemCPUPercent
+        self.wakeupsPerSec = wakeupsPerSec
+        self.pageinsPerSec = pageinsPerSec
+        self.diskReadMBPerSec = diskReadMBPerSec
+        self.diskWriteMBPerSec = diskWriteMBPerSec
         self.isOrphaned = isOrphaned
     }
 }
 
 /// Export-safe point-in-time hardware and process telemetry snapshot.
+/// System-wide memory figures. Each nil field means the OS did not report it; never shown as zero.
+public struct MemoryStats: Codable, Equatable, Sendable {
+    public let physicalBytes: UInt64?
+    public let swapUsedBytes: UInt64?
+    public let swapTotalBytes: UInt64?
+    public let compressedBytes: UInt64?
+
+    public init(
+        physicalBytes: UInt64? = nil,
+        swapUsedBytes: UInt64? = nil,
+        swapTotalBytes: UInt64? = nil,
+        compressedBytes: UInt64? = nil
+    ) {
+        self.physicalBytes = physicalBytes
+        self.swapUsedBytes = swapUsedBytes
+        self.swapTotalBytes = swapTotalBytes
+        self.compressedBytes = compressedBytes
+    }
+
+    public static let unavailable = MemoryStats()
+}
+
+/// One app group ranked by summed physical footprint across all its processes, active or idle.
+public struct MemoryLeader: Codable, Identifiable, Equatable, Sendable {
+    public let name: String
+    public let memoryMB: Double
+    public let processCount: Int
+    public let isSystem: Bool
+    public var id: String { name }
+
+    public init(name: String, memoryMB: Double, processCount: Int, isSystem: Bool) {
+        self.name = name
+        self.memoryMB = memoryMB
+        self.processCount = processCount
+        self.isSystem = isSystem
+    }
+}
+
 public struct Snapshot: Codable, Equatable, Sendable {
     public let date: Date
     public let chip: String
@@ -160,13 +407,19 @@ public struct Snapshot: Codable, Equatable, Sendable {
     public let charging: Bool?
     public var systemPowerWatts: Double?
     public var memoryPressure: MemoryPressure
+    public var memory: MemoryStats
+    public var memoryLeaders: [MemoryLeader]
     public var cpuCores: Int
     public var performanceCores: Int
     public var efficiencyCores: Int
+    /// Mean clock of active CPU cores since the previous sample. Nil means unavailable.
+    public var cpuFrequencyGHz: Double?
     public var cpuTrendPerMinute: Double?
     public let thermalState: ThermalPressure
     public let contributors: [Contributor]
     public var treeContributors: [Contributor]
+    public var agents: [AgentContributor]
+    public var workloads: [String: ContributorWorkload]
     public let processes: [ProcessReading]
     public var orphanedProcesses: [ProcessReading]
     public let observedProcesses: Int
@@ -191,13 +444,18 @@ public struct Snapshot: Codable, Equatable, Sendable {
         charging: Bool?,
         systemPowerWatts: Double? = nil,
         memoryPressure: MemoryPressure = .unavailable,
+        memory: MemoryStats = .unavailable,
+        memoryLeaders: [MemoryLeader] = [],
         cpuCores: Int = 0,
         performanceCores: Int = 0,
         efficiencyCores: Int = 0,
+        cpuFrequencyGHz: Double? = nil,
         cpuTrendPerMinute: Double? = nil,
         thermalState: ThermalPressure,
         contributors: [Contributor],
         treeContributors: [Contributor] = [],
+        agents: [AgentContributor] = [],
+        workloads: [String: ContributorWorkload] = [:],
         processes: [ProcessReading],
         orphanedProcesses: [ProcessReading] = [],
         observedProcesses: Int,
@@ -221,13 +479,18 @@ public struct Snapshot: Codable, Equatable, Sendable {
         self.charging = charging
         self.systemPowerWatts = systemPowerWatts
         self.memoryPressure = memoryPressure
+        self.memory = memory
+        self.memoryLeaders = memoryLeaders
         self.cpuCores = cpuCores
         self.performanceCores = performanceCores
         self.efficiencyCores = efficiencyCores
+        self.cpuFrequencyGHz = cpuFrequencyGHz
         self.cpuTrendPerMinute = cpuTrendPerMinute
         self.thermalState = thermalState
         self.contributors = contributors
         self.treeContributors = treeContributors
+        self.agents = agents
+        self.workloads = workloads
         self.processes = processes
         self.orphanedProcesses = orphanedProcesses
         self.observedProcesses = observedProcesses
@@ -238,16 +501,50 @@ public struct Snapshot: Codable, Equatable, Sendable {
     }
 }
 
+public struct HistoryContributor: Equatable, Sendable {
+    public let name: String
+    public let cpu: Double
+
+    public init(name: String, cpu: Double) {
+        self.name = name
+        self.cpu = cpu
+    }
+}
+
 public struct HistoryPoint: Identifiable, Encodable, Equatable, Sendable {
     public let date: Date
     public let cpu: Double?
     public let gpu: Double?
+    public let powerWatts: Double?
+    public let likelyContributors: [HistoryContributor]
+    /// UI-only context so chart hover can tie contributors to heat and memory events.
+    public let thermalState: ThermalPressure
+    public let memoryPressure: MemoryPressure
+    public let swapUsedBytes: UInt64?
     public var id: Date { date }
 
-    public init(date: Date, cpu: Double?, gpu: Double?) {
+    private enum CodingKeys: String, CodingKey {
+        case date, cpu, gpu
+    }
+
+    public init(
+        date: Date,
+        cpu: Double?,
+        gpu: Double?,
+        powerWatts: Double? = nil,
+        likelyContributors: [HistoryContributor] = [],
+        thermalState: ThermalPressure = .unknown,
+        memoryPressure: MemoryPressure = .unavailable,
+        swapUsedBytes: UInt64? = nil
+    ) {
         self.date = date
         self.cpu = cpu
         self.gpu = gpu
+        self.powerWatts = powerWatts
+        self.likelyContributors = likelyContributors
+        self.thermalState = thermalState
+        self.memoryPressure = memoryPressure
+        self.swapUsedBytes = swapUsedBytes
     }
 }
 
@@ -259,6 +556,7 @@ public struct ContributorControl: Equatable, Sendable {
     public let isOrphaned: Bool
     public let primaryPID: Int32?
     public let primaryBSDBirth: UInt64
+    public let rootPIDs: [Int32]
     public let executablePath: String?
     public let isOwnUser: Bool
     public let isStopped: Bool
@@ -267,12 +565,24 @@ public struct ContributorControl: Equatable, Sendable {
         applicationPaths.count == 1 ? applicationPaths.first : nil
     }
 
+    /// Resolves the primary outer `.app` path even when a tree contributor also touched a child bundle.
+    public var primaryApplicationPath: String? {
+        if let single = singleApplicationPath { return single }
+        guard !applicationPaths.isEmpty else { return nil }
+        if let exe = executablePath, let fromExe = SamplingCatalog.applicationPath(for: exe),
+           applicationPaths.contains(fromExe) {
+            return fromExe
+        }
+        return applicationPaths.min { $0.count < $1.count }
+    }
+
     public init(
         applicationPaths: [String] = [],
         isSystem: Bool = false,
         isOrphaned: Bool = false,
         primaryPID: Int32? = nil,
         primaryBSDBirth: UInt64 = 0,
+        rootPIDs: [Int32] = [],
         executablePath: String? = nil,
         isOwnUser: Bool = false,
         isStopped: Bool = false
@@ -282,6 +592,7 @@ public struct ContributorControl: Equatable, Sendable {
         self.isOrphaned = isOrphaned
         self.primaryPID = primaryPID
         self.primaryBSDBirth = primaryBSDBirth
+        self.rootPIDs = rootPIDs
         self.executablePath = executablePath
         self.isOwnUser = isOwnUser
         self.isStopped = isStopped
@@ -311,29 +622,49 @@ public struct ProcessControl: Equatable, Sendable {
         self.isStopped = isStopped
         self.isSystem = isSystem
     }
+
+    /// Row control for the process tree under this one process.
+    public func treeControl(pid: Int32) -> ContributorControl {
+        ContributorControl(
+            isSystem: isSystem,
+            primaryPID: pid,
+            primaryBSDBirth: bsdBirth,
+            rootPIDs: [pid],
+            executablePath: executablePath,
+            isOwnUser: isOwnUser,
+            isStopped: isStopped
+        )
+    }
 }
 
 /// Non-Encodable index of local process paths, bundle paths, and kernel birth stamps.
 public struct ControlIndex: Equatable, Sendable {
     public let byApp: [String: ContributorControl]
     public let byTreeApp: [String: ContributorControl]
+    public let byAgent: [String: ContributorControl]
     public let byPID: [Int32: ProcessControl]
 
-    public static let empty = ControlIndex(byApp: [:], byTreeApp: [:], byPID: [:])
+    public static let empty = ControlIndex(byApp: [:], byTreeApp: [:], byAgent: [:], byPID: [:])
 
     public init(
         byApp: [String: ContributorControl],
         byTreeApp: [String: ContributorControl],
+        byAgent: [String: ContributorControl] = [:],
         byPID: [Int32: ProcessControl]
     ) {
         self.byApp = byApp
         self.byTreeApp = byTreeApp
+        self.byAgent = byAgent
         self.byPID = byPID
     }
 
     public func contributorControl(for id: String, treeMode: Bool) -> ContributorControl {
         let map = treeMode && !byTreeApp.isEmpty ? byTreeApp : byApp
         return map[id] ?? byApp[id] ?? ContributorControl()
+    }
+
+    public func agentControl(for id: String) -> ContributorControl {
+        byAgent[id] ?? ContributorControl()
     }
 
     public func processControl(for pid: Int32) -> ProcessControl {
@@ -350,6 +681,21 @@ public struct SampleObservation: Equatable, Sendable {
         self.snapshot = snapshot
         self.controls = controls
     }
+
+    /// Preferred contributors with their controls, in snapshot order.
+    public var controlledContributors: [(contributor: Contributor, control: ContributorControl)] {
+        let useTrees = !snapshot.treeContributors.isEmpty
+        return ThermalAssessment.preferredContributors(in: snapshot).map {
+            ($0, controls.contributorControl(for: $0.id, treeMode: useTrees))
+        }
+    }
+}
+
+extension Snapshot {
+    /// CPU averages need about this many seconds of samples.
+    static let warmUpSeconds = 14.5
+
+    public var isWarmingUp: Bool { evidenceSeconds < Self.warmUpSeconds }
 }
 
 // MARK: Shared pure preference value types

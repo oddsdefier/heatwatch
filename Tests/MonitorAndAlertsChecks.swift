@@ -22,6 +22,12 @@ private final class FakeHoldTimerAdapter: HoldTimerAdapter, @unchecked Sendable 
         }
     }
 
+    var sleepCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return scheduledSleeps.count
+    }
+
     func advance(by delta: Double) {
         lock.lock()
         now += delta
@@ -57,14 +63,16 @@ enum MonitorAndAlertsChecks {
         cpu: Double? = 45,
         thermal: ThermalPressure = .normal,
         evidenceSeconds: Double = 30,
-        orphans: [ProcessReading] = []
+        orphans: [ProcessReading] = [],
+        memoryPressure: MemoryPressure = .normal,
+        memory: MemoryStats = .unavailable
     ) -> SampleObservation {
         let editor = Contributor(id: "Editor", name: "Editor", cpu: 40, averageCPU: 40, processCount: 2)
         let snap = Snapshot(
             date: date, chip: "Apple M4", sensors: [], cpuTemperature: cpu, cpuPeak: cpu,
             gpuTemperature: 40, batteryTemperature: 32, fanRPM: 0, fanCount: 1,
-            gpuUsage: 10, charging: false, systemPowerWatts: 10, memoryPressure: .normal,
-            cpuCores: 10, thermalState: thermal, contributors: [editor], treeContributors: [editor],
+            gpuUsage: 10, charging: false, systemPowerWatts: 10, memoryPressure: memoryPressure,
+            memory: memory, cpuCores: 10, thermalState: thermal, contributors: [editor], treeContributors: [editor],
             processes: orphans, orphanedProcesses: orphans, observedProcesses: 10,
             sampleSeconds: 5, evidenceSeconds: evidenceSeconds, explanation: "OK", notice: nil
         )
@@ -113,10 +121,21 @@ enum MonitorAndAlertsChecks {
         precondition(core.latestHistory.count == 3, "Minor -3s NTP step must not wipe history")
         let gen3 = core.beginRefresh()!
         _ = core.completeSample(
-            makeObservation(date: t0.addingTimeInterval(-5), cpu: 46), forGeneration: gen3,
+            makeObservation(
+                date: t0.addingTimeInterval(-5), cpu: 46, thermal: .warm,
+                memoryPressure: .warning, memory: MemoryStats(swapUsedBytes: 4_800_000_000)
+            ), forGeneration: gen3,
             profile: .smart, alertsEnabled: false, unit: .celsius
         )
         precondition(core.latestHistory.count == 1, "Large backward clock jump must reset history")
+        precondition(core.latestHistory[0].likelyContributors.first?.name == "Editor"
+                     && core.latestHistory[0].likelyContributors.first?.cpu == 40
+                     && core.latestHistory[0].powerWatts == 10,
+                     "HistoryPoint must capture instantaneous likely contributors and watts for spike inspection")
+        precondition(core.latestHistory[0].thermalState == .warm
+                     && core.latestHistory[0].memoryPressure == .warning
+                     && core.latestHistory[0].swapUsedBytes == 4_800_000_000,
+                     "HistoryPoint must capture heat and memory events so contributors link to them")
 
         // 4. Sleep/wake generation fence drops stale pre-sleep result and triggers fresh sample.
         let preSleepGen = core.beginRefresh()!
@@ -165,6 +184,15 @@ enum MonitorAndAlertsChecks {
         precondition(engine.trackedAlertCount == 1, "Expired pressure/hot cooldown keys must prune after 600s")
     }
 
+    /// A new task starts at an unknown time, so wait for its effect. The next check reports a timeout.
+    @MainActor
+    private static func waitUntil(_ condition: () -> Bool) async {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition(), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
     @MainActor
     private static func checkHoldTimer() async {
         let adapter = FakeHoldTimerAdapter()
@@ -172,7 +200,7 @@ enum MonitorAndAlertsChecks {
         var expired = 0
 
         timer.start(durationSeconds: 4.0) { expired += 1 }
-        await Task.yield()
+        await waitUntil { adapter.sleepCount == 1 }
         precondition(timer.isRunning && adapter.scheduledSleeps == [4.0])
 
         // Advance 1.5s, then overlap .hover and .panelHidden holds -> elapsed must be subtracted ONCE (2.5s left).
@@ -189,7 +217,7 @@ enum MonitorAndAlertsChecks {
 
         // Releasing final hold resumes with exact 2.5s remaining (not restarting at 4.0s).
         timer.release(.panelHidden)
-        await Task.yield()
+        await waitUntil { adapter.sleepCount == 2 }
         precondition(timer.isRunning && adapter.scheduledSleeps.count == 2 && abs(adapter.scheduledSleeps[1] - 2.5) < 0.001)
 
         // First cancelled sleep does NOT expire; second resumed sleep fires expiration.
@@ -197,8 +225,7 @@ enum MonitorAndAlertsChecks {
         await Task.yield()
         precondition(expired == 0)
         adapter.fireNextSleep()
-        await Task.yield()
-        await Task.yield()
+        await waitUntil { expired == 1 }
         precondition(expired == 1 && !timer.isRunning)
         adapter.drainAllSleeps()
     }
