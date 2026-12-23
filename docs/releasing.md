@@ -8,7 +8,7 @@ separately downloaded build. Do not tell users to disable Gatekeeper.
 Before tagging a release:
 
 1. Update the version/build in `Resources/Info.plist` and producer version in
-   `Sources/HeatWatch/Sharing.swift` together.
+   `Sources/HeatWatchCore/Sharing.swift` together.
 2. Run `sh scripts/check.sh` and the manual checks in [testing](testing.md).
 3. Confirm GitHub CI passes for the exact commit. Verify M4 sensor behavior on
    real hardware; CI cannot prove sensor compatibility.
