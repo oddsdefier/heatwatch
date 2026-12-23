@@ -1,0 +1,4 @@
+#!/bin/sh
+if command -v gitleaks >/dev/null 2>&1; then
+    exec gitleaks git --staged --redact --no-banner
+fi

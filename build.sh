@@ -3,9 +3,16 @@ set -eu
 cd "$(dirname "$0")"
 # SwiftPM stamps the minimum macOS version as the SDK version. Stamp the real SDK instead.
 sdk_version=$(xcrun --sdk macosx --show-sdk-version)
-swift build -c release -Xcc -Wall -Xcc -Wextra -Xcc -Werror \
-    -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete \
-    -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$sdk_version"
+build_release() {
+    swift build -c release -Xcc -Wall -Xcc -Wextra -Xcc -Werror \
+        -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete \
+        -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$sdk_version" "$@"
+}
+if [ "${1:-}" = --core-only ]; then
+    build_release --product HeatWatchCore
+    exit 0
+fi
+build_release
 bin_dir=$(swift build -c release --show-bin-path)
 app_dir="$PWD/.build/HeatWatch.app"
 rm -rf "$app_dir"

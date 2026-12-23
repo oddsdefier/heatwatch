@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify tag and version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag
+        run: sh scripts/check-release.sh "$GITHUB_REF_NAME"
+
+  checks:
+    name: CI
+    needs: verify
+    uses: ./.github/workflows/ci.yml
+
+  draft:
+    name: Create draft release
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Package source
+        run: |
+          name="heatwatch-${GITHUB_REF_NAME#v}"
+          mkdir "$RUNNER_TEMP/dist"
+          git archive --format=tar.gz --prefix="$name/" -o "$RUNNER_TEMP/dist/$name.tar.gz" "$GITHUB_SHA"
+          cd "$RUNNER_TEMP/dist"
+          sha256sum "$name.tar.gz" > SHA256SUMS
+      - name: Attest source archive
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/dist/*.tar.gz
+      - name: Create draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          existing=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name')
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$existing"; then
+            echo "::error::A release for $GITHUB_REF_NAME already exists. This job never overwrites it."
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
+            --title "HeatWatch ${GITHUB_REF_NAME#v}"
+          if ! gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP"/dist/*; then
+            if gh release delete "$GITHUB_REF_NAME" --yes; then
+              echo "::error::The upload failed. This job removed its incomplete draft."
+            else
+              echo "::error::The upload failed and the incomplete draft remains. Delete it, then rerun this job."
+            fi
+            exit 1
+          fi

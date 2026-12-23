@@ -1,0 +1,4 @@
+module Hardware {
+    header "Hardware.h"
+    export *
+}

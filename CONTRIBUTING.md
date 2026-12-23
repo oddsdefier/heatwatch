@@ -12,6 +12,7 @@ if needed, then check `swift --version`. No third-party packages are required.
 ```sh
 git clone https://github.com/oddsdefier/heatwatch.git
 cd heatwatch
+git config core.hooksPath .githooks
 sh scripts/check.sh
 open .build/HeatWatch.app
 ```
@@ -34,7 +35,8 @@ See [the architecture](docs/architecture.md) and [testing guide](docs/testing.md
 - Describe processes as likely contributors, never proven heat causes.
 - Do not collect command arguments, browser URLs, or credentials.
 - Do not add telemetry, a background server, or disk archives of readings.
-- App Quit actions must remain normal, confirmed, and cancellable. No force quit.
+- Quit must stay normal, confirmed, and cancellable.
+- Force Quit must stay a separate, confirmed action. Never use it automatically.
 - Add tests for changed calculations and privacy behavior. Update relevant docs.
 
 ## Reporting bugs
@@ -47,7 +49,27 @@ Screenshots and copied JSON can reveal the apps you use. Review and redact
 that information before publishing it. Never attach credentials or unreviewed
 process logs. Use [private reporting](SECURITY.md) for vulnerabilities.
 
+## Commits
+
+Use [Conventional Commits](https://www.conventionalcommits.org/) with a lowercase subject:
+
+```text
+fix(sensors): show unavailable when a read fails
+```
+
+- Types: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`, `ci`, `build`, `perf`.
+- The scope is optional. Keep the subject to 72 characters, with no final period.
+- Leave line 2 empty. Explain the reason in the body when it is not clear.
+- Do not add AI or tool credit lines.
+
+The `git config` command above turns on the hooks for this clone. They check the
+message, and they scan for secrets if `gitleaks` is installed. The setting
+replaces a global `core.hooksPath` in this clone.
+
 ## Pull requests
+
+Write the title like a commit subject. Keep the body short, and fill in
+Summary, Validation, and Risks. CI checks the title, body, and commits.
 
 Keep each pull request focused. Explain the problem, the change, and the checks
 run. Sensor changes should name the source used for sensor identities and

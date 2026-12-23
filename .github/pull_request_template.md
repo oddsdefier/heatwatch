@@ -1,12 +1,13 @@
-## What changed?
+## Summary
 
-## How was it tested?
+<!-- State what changed and why. Use one to three short points. -->
 
-- [ ] `sh scripts/check.sh` passes on macOS with Swift 6 or later.
-- [ ] UI changes checked manually, including unavailable readings where possible.
-- [ ] No new collection of command arguments, browser URLs, or credentials.
-- [ ] Temperature bands are context, not hardware safety limits.
-- [ ] Process activity is described as a likely contributor, not a proven cause.
+## Validation
 
-Include the chip/macOS version for sensor changes. Review screenshots and
-logs for private app/process names before attaching them.
+- [ ] `sh scripts/check.sh`
+
+<!-- Add manual UI checks, or the chip and macOS version for sensor changes. -->
+
+## Risks
+
+<!-- State known risks. Write "None" if you know of none. -->

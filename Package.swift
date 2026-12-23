@@ -5,7 +5,7 @@ let package = Package(
     name: "HeatWatch",
     platforms: [.macOS(.v14)],
     products: [
-        .library(name: "HeatWatchCore", targets: ["HeatWatchCore"]),
+        .library(name: "HeatWatchCore", type: .static, targets: ["HeatWatchCore"]),
         .executable(name: "HeatWatch", targets: ["HeatWatch"])
     ],
     targets: [
