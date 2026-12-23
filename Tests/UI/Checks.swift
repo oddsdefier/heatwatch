@@ -83,9 +83,20 @@ struct DashboardChecks {
             precondition(size.width == 308, "Scrolling must preserve the popover width: \(size)")
             precondition(size.height == min(height, 520), "Popover height must follow its content up to the cap")
             if height > size.height {
-                precondition(hasVerticalScroller(view), "Overflow must support dragging the macOS scroll thumb")
+                precondition(showsVerticalScroller(view), "Overflow must support dragging the macOS scroll thumb")
             }
         }
+    }
+
+    /// SwiftUI updates its scroller some run-loop turns after layout, so wait for it.
+    @MainActor
+    private static func showsVerticalScroller(_ view: NSView) -> Bool {
+        let deadline = Date().addingTimeInterval(2)
+        while !hasVerticalScroller(view), Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+            view.layoutSubtreeIfNeeded()
+        }
+        return hasVerticalScroller(view)
     }
 
     @MainActor
@@ -124,7 +135,7 @@ struct DashboardChecks {
         monitor.observation = observation(apps: 8, processes: 8)
         let scrolling = fit(panel, hosting.view)
         precondition(scrolling == baseline, "Extra contributors must not resize the panel")
-        precondition(hasVerticalScroller(hosting.view), "Extra contributors need a draggable scroll thumb")
+        precondition(showsVerticalScroller(hosting.view), "Extra contributors need a draggable scroll thumb")
         let populatedHistory = sampleHistory()
         for history in [[], populatedHistory] {
             monitor.history = history
