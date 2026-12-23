@@ -1,21 +1,54 @@
 # Releasing
 
-The repository currently distributes source. There is no automatic notarized
-binary release workflow. `sh build.sh` creates a local ad-hoc signed app.
-That is not an Apple Developer ID signature, and Gatekeeper may block a
-separately downloaded build. Do not tell users to disable Gatekeeper.
+HeatWatch releases contain source only. `sh build.sh` creates a local ad-hoc
+signed app. That is not an Apple Developer ID signature, and Gatekeeper may
+block a separately downloaded build. Do not tell users to disable Gatekeeper.
 
-Before tagging a release:
+## Prepare
 
 1. Update the version/build in `Resources/Info.plist` and producer version in
    `Sources/HeatWatchCore/Sharing.swift` together.
 2. Run `sh scripts/check.sh` and the manual checks in [testing](testing.md).
-3. Confirm GitHub CI passes for the exact commit. Verify M4 sensor behavior on
-   real hardware; CI cannot prove sensor compatibility.
-4. Review the diff and release text for private process data, credentials,
-   machine-specific paths, and claims of proven heat causation.
-5. With maintainer approval, tag the tested commit and create a GitHub release
-   describing compatibility limits, changes, and known issues.
+   Verify M4 sensor behavior on real hardware; CI cannot prove sensor
+   compatibility.
+3. Review the diff for private process data, credentials, machine-specific
+   paths, and claims of proven heat causation.
+4. Merge to `main` and confirm that CI passes.
+
+## Tag
+
+With maintainer approval, tag the tested commit and push only that tag:
+
+```sh
+git tag -a v1.2.3 -m "HeatWatch 1.2.3" <commit>
+git push origin v1.2.3
+```
+
+The [release workflow](../.github/workflows/release.yml) then:
+
+1. Checks that the tag is on `main` and matches both version values.
+2. Runs all CI checks on the tagged commit.
+3. Creates a **draft** release with a source archive, `SHA256SUMS`, and a
+   signed build attestation.
+
+The workflow never publishes a release or replaces an existing one.
+
+## Publish
+
+1. Edit the draft notes. Add compatibility limits, changes, and known issues.
+2. Review the notes for the private data listed above.
+3. Publish the draft on GitHub.
+
+If a job gets no runner, rerun the failed job. If the checks find a defect, fix
+it and release a new version. Do not move a pushed tag.
+
+Users can verify a downloaded archive:
+
+```sh
+gh attestation verify heatwatch-1.2.3.tar.gz --repo oddsdefier/heatwatch
+```
+
+## Future app downloads
 
 A future downloadable app release should use Developer ID signing, hardened
 runtime, notarization, and stapling before distribution. Credentials belong in
