@@ -115,7 +115,7 @@ Short-lived processes can exit between samples, and macOS restricts access to so
 sh scripts/check.sh
 ```
 
-This script runs C SMC decoder tests, Swift 6 logic tests, native UI sizing checks in light and dark appearance, the strict release build, signature verification, and live diagnostic validation. GitHub Actions runs the same checks on macOS 15 (Intel) and macOS 26 (Apple silicon). Hosted CI machines may lack sensors, so passing CI does not prove hardware sensor support on every Mac.
+This script runs C SMC decoder tests, Swift 6 logic tests, native UI sizing checks in light and dark appearance, the strict release build, signature verification, and live diagnostic validation. GitHub Actions runs the same checks on macOS 26 (Apple silicon). The macOS 15 (Intel) job skips the UI checks because Metal aborts on that runner. Hosted CI machines may lack sensors, so passing CI does not prove hardware sensor support on every Mac.
 
 To run deterministic and UI tests without rebuilding the app bundle:
 

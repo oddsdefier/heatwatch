@@ -6,7 +6,7 @@
 sh scripts/check.sh
 ```
 
-This command runs locally and in GitHub Actions on macOS 15 (Intel) and macOS 26 (Apple silicon). The macOS 14 deployment target still requires manual checks because GitHub no longer hosts a macOS 14 runner. The suite requires Swift 6 or later, Python 3, and Apple's Command Line Tools. It downloads no test frameworks or Python packages.
+This command runs locally and in GitHub Actions on macOS 15 (Intel) and macOS 26 (Apple silicon). The Intel job sets `SKIP_UI_CHECKS=1` because Metal aborts on that runner. Run the UI checks on a real Intel Mac when you can. The macOS 14 deployment target still requires manual checks because GitHub no longer hosts a macOS 14 runner. The suite requires Swift 6 or later, Python 3, and Apple's Command Line Tools. It downloads no test frameworks or Python packages.
 
 | Check | Coverage |
 | --- | --- |

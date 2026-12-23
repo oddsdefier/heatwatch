@@ -31,4 +31,7 @@ jobs:
       - name: Show compiler
         run: swift --version
       - name: Test, build, and validate live diagnostics
+        env:
+          # Metal aborts on the hosted Intel runner. The macos-26 job runs the UI checks.
+          SKIP_UI_CHECKS: ${{ matrix.os == 'macos-15-intel' && '1' || '0' }}
         run: sh scripts/check.sh

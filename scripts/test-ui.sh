@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+# Metal aborts when it renders these views on the hosted Intel runner.
+if [ "${SKIP_UI_CHECKS:-0}" = 1 ]; then
+    echo "SKIPPED native UI checks: SKIP_UI_CHECKS=1."
+    exit 0
+fi
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/heatwatch-ui.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 trap 'exit 1' HUP INT TERM
