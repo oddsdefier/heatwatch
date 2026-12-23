@@ -34,7 +34,8 @@ See [the architecture](docs/architecture.md) and [testing guide](docs/testing.md
 - Describe processes as likely contributors, never proven heat causes.
 - Do not collect command arguments, browser URLs, or credentials.
 - Do not add telemetry, a background server, or disk archives of readings.
-- App Quit actions must remain normal, confirmed, and cancellable. No force quit.
+- Quit must stay normal, confirmed, and cancellable.
+- Force Quit must stay a separate, confirmed action. Never use it automatically.
 - Add tests for changed calculations and privacy behavior. Update relevant docs.
 
 ## Reporting bugs
