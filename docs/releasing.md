@@ -27,7 +27,8 @@ git push origin v1.2.3
 The [release workflow](../.github/workflows/release.yml) then:
 
 1. Checks that the tag is on `main` and matches both version values.
-2. Runs all CI checks on the tagged commit.
+2. Checks the tagged commit on macOS 26 for both Apple silicon and Intel.
+   Apple silicon runs the native UI checks. The app still targets macOS 14.
 3. Creates a **draft** release with a source archive, `SHA256SUMS`, and a
    signed build attestation.
 

@@ -12,27 +12,45 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   checks:
     name: Checks (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel, macos-26]
+        os:
+          - ${{ github.ref_type == 'tag' && 'macos-26-intel' || 'macos-15-intel' }}
+          - ${{ github.event_name == 'pull_request' && 'macos-15' || 'macos-26' }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Show compiler
-        run: swift --version
-      - name: Test, build, and validate live diagnostics
+      - name: Identify Swift build inputs
+        id: build
+        shell: bash
         env:
-          # Metal aborts on the hosted Intel runner. The macos-26 job runs the UI checks.
-          SKIP_UI_CHECKS: ${{ matrix.os == 'macos-15-intel' && '1' || '0' }}
+          RUNNER_KEY: ${{ runner.os }}-${{ runner.arch }}-${{ matrix.os }}
+          BUILD_KEY: ${{ hashFiles('Package.swift', 'build.sh') }}
+        run: |
+          sdk=$(xcrun --sdk macosx --show-sdk-build-version)
+          compiler=$(swift --version 2>&1 | tee /dev/stderr | shasum -a 256 | cut -d ' ' -f 1)
+          echo "prefix=swift-$RUNNER_KEY-$sdk-$compiler-$BUILD_KEY-" >> "$GITHUB_OUTPUT"
+      - name: Cache Swift build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .build
+            !.build/HeatWatch.app
+          key: ${{ steps.build.outputs.prefix }}${{ hashFiles('Sources/**') }}
+          restore-keys: ${{ steps.build.outputs.prefix }}
+      - name: Test, build, and validate live diagnostics
+        timeout-minutes: 15
+        env:
+          # Metal aborts on the hosted Intel runner. Apple silicon runs the UI checks.
+          SKIP_UI_CHECKS: ${{ runner.arch == 'X64' && '1' || '0' }}
         run: sh scripts/check.sh

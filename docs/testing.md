@@ -6,17 +6,25 @@
 sh scripts/check.sh
 ```
 
-This command runs locally and in GitHub Actions on macOS 15 (Intel) and macOS 26 (Apple silicon). The Intel job sets `SKIP_UI_CHECKS=1` because Metal aborts on that runner. Run the UI checks on a real Intel Mac when you can. The macOS 14 deployment target still requires manual checks because GitHub no longer hosts a macOS 14 runner. The suite requires Swift 6 or later, Python 3, and Apple's Command Line Tools. It downloads no test frameworks or Python packages.
+This command builds the release app once. Both test suites link the same static `HeatWatchCore` library, which includes `Hardware`. Standalone test commands build only the library and the requested checks.
+
+| GitHub Actions run | Apple silicon | Intel |
+| --- | --- | --- |
+| Pull request | macOS 15 | macOS 15 |
+| Push to `main` or manual branch run | macOS 26 | macOS 15 |
+| Release tag or manual tag run | macOS 26 | macOS 26 |
+
+Hosted Intel jobs set `SKIP_UI_CHECKS=1` because of Metal rendering failures. Run the UI checks on a real Intel Mac when you can. Check macOS 14 support manually. The suite requires Swift 6 or later, Python 3, and Apple's Command Line Tools. It downloads no test frameworks or Python packages.
 
 | Check | Coverage |
 | --- | --- |
-| `sh scripts/test.sh` | Compiles `Hardware.c` and the entire `Sources/HeatWatchCore/*.swift` module under Swift 6, complete concurrency checking, and warnings as errors. Tests every deepened core module through its interface: C SMC decoding (`HardwareChecks`), status/budget/gate/projection (`ThermalAssessmentChecks`), reconnect/fanless/ps/cadence/tree/orphan (`SamplingEngineChecks`), pause/escalation/respawn/force-override (`ProcessControllerChecks`), sleep fencing/alerts/hold timers (`MonitorAndAlertsChecks`), guard retries, undo, and shutdown (`AgentGuardChecks`), row rules, messages, and timing (`RowActionsChecks`), CLI dispatch, flag errors, and `run` supervision (`CLIChecks`), and export privacy (`SharingChecks`). |
-| `sh scripts/test-ui.sh` | Compiles `HeatWatchCore` and `Sources/HeatWatch/*.swift` under Swift 6, complete concurrency checking, and warnings as errors, then verifies fixed popup width and height across Apps, Trees, and Procs, empty/populated/warming states, and Celsius and Fahrenheit in light and dark appearance. |
+| `sh scripts/test.sh` | Runs core checks and then UI checks. Core checks cover C SMC decoding (`HardwareChecks`), status/budget/gate/projection (`ThermalAssessmentChecks`), reconnect/fanless/ps/cadence/tree/orphan (`SamplingEngineChecks`), pause/escalation/respawn/force-override (`ProcessControllerChecks`), sleep fencing/alerts/hold timers (`MonitorAndAlertsChecks`), guard retries, undo, and shutdown (`AgentGuardChecks`), row rules, messages, and timing (`RowActionsChecks`), CLI dispatch, flag errors, and `run` supervision (`CLIChecks`), and export privacy (`SharingChecks`). |
+| `sh scripts/test-ui.sh` | Runs only the UI checks. Verifies fixed popup width and height across Apps, Trees, and Procs, empty/populated/warming states, and Celsius and Fahrenheit in light and dark appearance. |
 | `sh build.sh` | Builds the release app across all three SwiftPM targets with C and Swift warnings as errors, complete concurrency checking, Info.plist lint, and ad-hoc signature verification. |
 | Live diagnostic validator | Checks two live diagnostic JSON snapshots for valid optional temperature, power, memory, fan, and counter ranges, unavailable notices, and the absence of filesystem paths or kernel birth stamps. |
 | `git diff --check` | Fails on patch whitespace errors. |
 
-Tests compile directly with `swiftc` because Command Line Tools installations may lack XCTest and SwiftUI macro plugins. Assertions use `precondition`, not debug-only `assert`, so any failure exits nonzero.
+The test scripts use `swiftc` with Swift 6, complete concurrency checks, and warnings as errors because Command Line Tools installations may lack XCTest and SwiftUI macro plugins. Assertions use `precondition`, not debug-only `assert`, so any failure exits nonzero.
 
 Live diagnostics accept absent hardware because hosted CI Macs may expose no SMC sensors, no battery, or restricted process counters. Passing CI verifies the build and failure handling, not hardware compatibility on every Mac. The check script deletes temporary diagnostics on exit and never uploads them.
 

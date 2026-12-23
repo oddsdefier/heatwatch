@@ -1,8 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-sh scripts/test.sh
-sh build.sh
+sh scripts/test.sh --with-app
 # Diagnostics contain app/process names. Keep them private and remove them on exit.
 diagnostics=$(mktemp "${TMPDIR:-/tmp}/heatwatch-check.XXXXXX")
 trap 'rm -f "$diagnostics"' EXIT HUP INT TERM
