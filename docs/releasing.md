@@ -1,21 +1,13 @@
 # Releasing
 
-HeatWatch releases contain source only. `sh build.sh` creates a local ad-hoc
-signed app. That is not an Apple Developer ID signature, and Gatekeeper may
-block a separately downloaded build. Do not tell users to disable Gatekeeper.
+HeatWatch releases are source archives only. `sh build.sh` applies a local ad-hoc signature, not an Apple Developer ID signature, so Gatekeeper may block separately downloaded binaries. Never tell users to disable Gatekeeper.
 
 ## Prepare
 
-1. Update the version/build in `Resources/Info.plist` and producer version in
-   `Sources/HeatWatchCore/Sharing.swift` together.
-2. Run `sh scripts/check.sh` and the manual checks in [testing](testing.md).
-   Verify M4 sensor behavior on real hardware; CI cannot prove sensor
-   compatibility.
-3. Review the diff for private process data, credentials, machine-specific
-   paths, and claims of proven heat causation.
-4. Confirm that CI passes on the final pull request before merging to `main`.
-   If the merged files differ or you pushed directly, run CI manually on
-   `main` and wait for it to pass before tagging.
+1. Bump the version and build in `Resources/Info.plist` and the fallback version in `Sources/HeatWatchCore/Sharing.swift` together.
+2. Run `sh scripts/check.sh` and the manual checks in [testing.md](testing.md). Test sensors on real Mac hardware, M4 when you have one, because CI cannot prove sensor support.
+3. Review the diff for private process data, credentials, machine paths, and claims of proven heat cause.
+4. Confirm CI passed on the final pull request before merging to `main`. If merged files differ or you pushed directly, run CI manually on `main` and wait for a green run before tagging.
 
 ## Tag
 
@@ -26,38 +18,30 @@ git tag -a v1.2.3 -m "HeatWatch 1.2.3" <commit>
 git push origin v1.2.3
 ```
 
-The [release workflow](../.github/workflows/release.yml) then:
+The [release workflow](../.github/workflows/release.yml) runs three steps:
 
-1. Checks that the tag is on `main` and matches both version values.
-2. Checks the tagged commit on macOS 26 for both Apple silicon and Intel.
-   Apple silicon runs the native UI checks. The app still targets macOS 14.
-3. Creates a **draft** release with a source archive, `SHA256SUMS`, and a
-   signed build attestation.
+1. It verifies the tag is on `main` and matches both version strings.
+2. It runs checks on macOS 26 for Apple silicon and Intel, with native UI checks on Apple silicon. The app still targets macOS 14.
+3. It creates a draft release with a source archive, `SHA256SUMS`, and a signed build attestation.
 
-The workflow never publishes a release or replaces an existing one.
+The workflow never publishes a release and never overwrites an existing one.
 
 ## Publish
 
-1. Edit the draft notes. Add compatibility limits, changes, and known issues.
-2. Review the notes for the private data listed above.
+1. Add compatibility limits, changes, and known issues to the draft notes.
+2. Check the notes for private data.
 3. Publish the draft on GitHub.
 
-Publish only if the release workflow passed. A cancelled job, a lost runner, or
-a failed cleanup can leave an incomplete draft. Delete that draft, then rerun
-the job.
+Publish only after the workflow succeeds. A cancelled job, lost runner, or failed cleanup can leave an incomplete draft. Delete that draft and rerun the job.
 
-If a job gets no runner, rerun the failed job. If the checks find a defect, fix
-it and release a new version. Do not move a pushed tag.
+Rerun a job that got no runner. If checks catch a bug, fix it on `main` and cut a new version. Never move a pushed tag.
 
-Users can verify a downloaded archive:
+Verify a downloaded archive with GitHub CLI:
 
 ```sh
 gh attestation verify heatwatch-1.2.3.tar.gz --repo oddsdefier/heatwatch
 ```
 
-## Future app downloads
+## Future binary releases
 
-A future downloadable app release should use Developer ID signing, hardened
-runtime, notarization, and stapling before distribution. Credentials belong in
-protected repository secrets, never in source or build logs. Signing and
-notarization are not set up by this repository's CI.
+Downloadable binaries will require Developer ID signing, hardened runtime, notarization, and stapling. Keep signing credentials in protected repository secrets, never in source or logs. CI does not configure signing or notarization yet.

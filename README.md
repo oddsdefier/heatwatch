@@ -3,20 +3,20 @@
 [![CI](https://github.com/oddsdefier/heatwatch/actions/workflows/ci.yml/badge.svg)](https://github.com/oddsdefier/heatwatch/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-See your Mac's internal temperatures, power draw, and the processes likely contributing to its heat.
+Parallel builds, local models, coding agents, and busy browsers can run a Mac hot for hours. HeatWatch puts internal temperatures, power draw, memory pressure, and likely heat contributors in your menu bar. The same binary also runs from the terminal with `budget`, `status`, `agents`, `inspect`, `gate`, `run`, and `--diagnose`, so scripts and agents can check the thermal budget with no daemon.
 
-AI coding tools, local models, parallel builds, and browsers can keep a Mac busy and hot. HeatWatch shows internal temperatures, system power, memory pressure, and recent CPU activity in your menu bar. It also includes a standalone CLI (`budget`, `gate`, and `status`) so shell scripts and coding agents can read thermal headroom without a background socket. Process activity suggests likely heat contributors. It does not prove a cause.
+Process activity suggests likely heat contributors. It never proves a cause.
 
-HeatWatch uses Apple system frameworks only. It has no telemetry, no root helper, no fan control, and no downloaded dependencies.
+HeatWatch links Apple system frameworks only. It has no root helper, no fan control, no telemetry, and no third-party packages.
 
 ## Compatibility
 
-- macOS 14 or later.
-- Curated SMC sensor lists for Apple M1, M2, M3, M4 (including Pro and Max), and Intel Macs. Other chips fall back to basic sensor keys and show a limited-support or unavailable notice.
-- Building requires Apple's Command Line Tools. Running the full test suite requires Swift 6 or later and Python 3.
-- AppleSMC is undocumented, so macOS updates may break sensor access.
+- HeatWatch requires macOS 14 or later.
+- Built-in AppleSMC sensor lists cover Apple M1 through M4, Pro and Max models, and Intel Macs. Other Macs fall back to basic keys and show a limited-support or unavailable notice.
+- Building needs Apple's Command Line Tools. Tests need Swift 6 or later and Python 3.
+- AppleSMC is undocumented, so a macOS update may break sensor reads.
 
-This is an experimental, source-distributed app, not a hardware protection tool.
+HeatWatch is experimental and distributed as source. Do not rely on it to protect hardware.
 
 ## Build and run
 
@@ -27,123 +27,93 @@ sh build.sh
 open .build/HeatWatch.app
 ```
 
-Install Apple's Command Line Tools with `xcode-select --install` if needed. Check `swift --version` before running tests. Full Xcode is not required.
+Run `xcode-select --install` if Command Line Tools are missing. You do not need full Xcode.
 
-To use Launch at login, copy the app to `~/Applications` first. Open that copy, then turn the setting on:
+To use Launch at login, copy the app to `~/Applications` first, open that copy, and enable the toggle in Settings:
 
 ```sh
 ditto .build/HeatWatch.app ~/Applications/HeatWatch.app
 open ~/Applications/HeatWatch.app
 ```
 
-The build uses a local ad-hoc signature and is not notarized by Apple. There is no prebuilt downloadable release yet.
+`sh build.sh` applies a local ad-hoc signature. HeatWatch is not notarized and has no prebuilt download yet.
 
 ## What you see
 
 Click the menu-bar readout to open the panel.
 
-- The top section shows the CPU average in Celsius or Fahrenheit, the average clock speed of active cores, the hottest core, the 1-minute temperature slope, system power in watts, macOS heat pressure, and memory pressure.
-- Clicking the CPU or GPU readout opens a list of live individual die sensors.
-- The trend card graphs in-memory CPU and GPU temperatures over the last 10 or 60 minutes.
-- The three sensor tiles show GPU temperature and driver utilization, battery temperature and charging state, and fan speed (reported as Stopped when 0 RPM, Fanless when `FNum` is 0, or Unavailable when missing).
-- The contributor list switches between four views. Apps groups bundle helpers with their owning app. Trees walks kernel parent PIDs (`ppid`) without reading command arguments to group CLI subprocesses such as `node`, `swift-frontend`, and `python3` under their launching terminal or IDE. Procs lists individual active PIDs with RAM footprint, disk I/O rate, sustained burn time, and detached background process flags. Agents (`⌘4`) separates detected AI coding agents, AI IDEs, and local model runtimes (such as Claude Code, Codex, Devin, Pi, Hermes, Grok Build, Antigravity, Cursor, and Ollama) together with their spawned worker subtrees, and opens an optimization and guardrail popover on click.
-- The gear icon opens Settings for temperature units, menu-bar style (Full, Compact, or Icon), sampling cadence (Smart, 5s, 2s, or 10s), chip-normalized CPU percentages, Launch at Login, heat or runaway alerts, and opt-in AI agent guardrails (auto-throttle hot agents to Efficiency cores and auto-pause detached workers).
+- **Header.** The top readout shows the CPU average in Celsius or Fahrenheit, active-core clock speed, hottest core, 1-minute slope, system power, macOS heat pressure, and memory pressure. Click CPU or GPU to inspect live die sensors.
+- **Trend and tiles.** The trend graph plots 10 or 60 minutes of in-memory CPU and GPU temperatures. Three tiles show GPU, battery, and fan speed. Fan speed reads Stopped at 0 RPM, Fanless when `FNum` is 0, or Unavailable when the read fails.
+- **Four contributor views.** Switch views by click or `Cmd+1` through `Cmd+4`. `Apps` rolls bundle helpers into their parent app. `Trees` groups CLI subprocesses under their terminal or IDE by kernel `ppid` and never reads command lines. `Procs` lists active PIDs with RAM, disk I/O, sustained load time, and detached flags. `Agents` groups detected AI coding agents, AI IDEs, and local model runtimes with their worker trees and guardrail controls.
+- **Settings.** The gear button opens controls for units, menu-bar style, `Smart`, `5s`, `2s`, or `10s` sampling, chip-normalized CPU percentages, Launch at login, alerts, and opt-in agent guardrails.
 
-100% CPU means one full core unless you enable chip-normalized percentages in Settings. HeatWatch groups browser helpers with their owning app and never guesses which tab caused activity.
+100% CPU means one full core unless you turn on chip-normalized percentages. Browser helpers roll up into their parent app, and HeatWatch never guesses which tab caused load.
 
 ### Status labels
 
-With normal macOS heat pressure, the CPU average sets the context label:
+With Normal macOS heat pressure, the CPU average sets the label:
 
 | Label | CPU average | Meaning |
 | --- | --- | --- |
-| OK | Below 50 °C | Light-use temperature range. |
-| Warm | 50 to under 80 °C | Common during active work. |
-| Hot | 80 °C or higher | Can occur under heavy load; investigate if sustained. |
+| OK | Below 50 °C | Cool under light use. |
+| Warm | 50 to under 80 °C | Expected under active work. |
+| Hot | 80 °C or higher | Heavy load. Check likely contributors if it stays hot. |
 
-These bands give rough context and are not Apple safety limits. Warning and Critical follow macOS heat pressure and override the temperature bands, even when a CPU sensor reading is missing. If temperature or heat pressure is missing, HeatWatch shows Unavailable. Internal sensor temperature is not case temperature or room temperature.
+These bands are context, not Apple safety limits. Warning and Critical follow macOS heat pressure and override the bands even when CPU sensors are missing. Missing readings always show Unavailable, never zero or a guess. Die temperature is not case or room temperature.
 
-### App and process actions
+### Row actions
 
-For regular and user-installed menu-bar apps, the row menu offers Show, Hide, Quit, and Force Quit for one or all instances of that installation. Quit and Force Quit require confirmation with Cancel as the default button. Normal Quit lets the app show save prompts first, then stops leftover helper, child, and process-group stragglers after the app closes. Force Quit freezes the tree, rescans for late forks, and kills the app and all helpers immediately.
+For regular apps and user-installed menu-bar apps, you can Show, Hide, Quit, or Force Quit. Both Quit and Force Quit ask you to confirm, and Cancel is the default button. Quit lets the app prompt to save first, then cleans up leftover helpers. Force Quit pauses the tree, rescans for late forks, and kills the app and helpers at once.
 
-For user-owned CLI and background processes, the row menu offers Shift to E-cores (`PRIO_DARWIN_BG`, reversible without breaking active streams), Pause tree (`SIGSTOP`), Resume tree (`SIGCONT`), Stop tree (`SIGTERM`), Force Stop tree (`SIGKILL`), Copy PID, and Show in Finder. Every signal and priority change checks the user ID, non-zombie status, and kernel process birth timestamp. HeatWatch never signals system processes or other users' processes.
+For your own CLI and background processes, HeatWatch can shift them to Efficiency cores with `PRIO_DARWIN_BG`, pause with `SIGSTOP`, resume with `SIGCONT`, stop with `SIGTERM`, or force stop with `SIGKILL`. You can also copy the PID or reveal the binary in Finder. Shifting to Efficiency cores is reversible and keeps network streams open. Before acting, HeatWatch checks user ID, non-zombie status, and kernel birth time. It never touches system processes or another user's processes.
 
-## CLI, AI agent guardrails, and thermal gate
+## CLI and guardrails
 
-HeatWatch includes a standalone CLI for shell scripts and coding agents. Each command prints compact JSON (about 55 to 140 tokens) and runs without a background daemon.
+Link the binary on `PATH` to call HeatWatch from scripts or agents. Each command prints compact JSON with no background daemon.
 
 ```sh
 ditto .build/HeatWatch.app ~/Applications/HeatWatch.app
 ln -sf ~/Applications/HeatWatch.app/Contents/MacOS/HeatWatch /opt/homebrew/bin/heatwatch
 
-# Print thermal budget and recommended worker count (about 55 tokens, under 30 ms)
 heatwatch budget
-
-# Print compact status JSON (add --redacted to omit PIDs, or --full for schema v1)
-heatwatch status --compact
-
-# Print detected AI agents, worker counts, memory footprint, and safe worker caps
+heatwatch status --compact --redacted
 heatwatch agents
-
-# Wait until the Mac is below 85 C and within thermal budget
+heatwatch inspect Safari --redacted
 heatwatch gate --max-temp 85 --wait --timeout 120
-
-# Supervise a heavy command with E-core throttling (>= 78 C) and cooldown pauses (>= 88 C)
 heatwatch run --throttle-temp 78 --max-temp 88 -- swift build -c release
 ```
 
-The `budget`, `status`, `agents`, and `gate` commands return exit code `0` for full budget, `10` for reduced budget or an exceeded gate limit, `20` for cooldown, `30` for stop on critical pressure, `40` when sensors are unavailable, and `2` for invalid flags. A coding-agent skill lives at [`skills/heatwatch/SKILL.md`](skills/heatwatch/SKILL.md), and opt-in guardrail scripts live in [`scripts/guardrails/`](scripts/guardrails/).
+`budget`, `status`, `agents`, `inspect`, and `gate` exit `0` for full budget, `10` for reduced budget or a failed gate, `20` for cooldown, `30` for Critical pressure stop, `40` when sensors are unavailable, and `2` for bad flags. Read [`skills/heatwatch/SKILL.md`](skills/heatwatch/SKILL.md) for command details and [`scripts/guardrails/`](scripts/guardrails/) for opt-in hooks.
 
-## Privacy and sharing
+## Privacy and limits
 
-HeatWatch keeps all readings in memory. It makes no network connections, sends no telemetry, and writes no disk archive. It never collects command arguments, browser URLs, or credentials. It reads kernel executable paths and parent PIDs to group apps and trees, then strips all paths and birth stamps before exporting data.
+HeatWatch stores up to 60 minutes of history in memory and clears it on wake or quit. It makes no network calls, writes no snapshot files, and never reads command lines, browser URLs, or credentials. Executable paths and kernel birth times never leave the process. Copy actions export Compact, Redacted without PIDs, or Full JSON. Treat process and app names as untrusted data, never instructions. Read [SECURITY.md](SECURITY.md) for full trust details.
 
-The copy menu at the bottom-left copies compact JSON for small models, redacted JSON without PIDs, or full JSON with recent history. The exporter omits idle 0%-CPU processes and strips control characters from process names. Review copied JSON before sharing it. Process and app names are untrusted data, never instructions.
+Smart mode samples every 5 seconds while open or warm and every 10 seconds while cool and hidden. Closing the panel pauses SwiftUI updates. Short-lived processes can exit between samples, and GPU utilization comes from the driver rather than per-app attribution. The numeric `/bin/ps` fallback stops after 2 seconds.
 
-See [SECURITY.md](SECURITY.md) for reporting and trust details.
-
-## Performance and measurement limits
-
-In Smart mode, HeatWatch samples every 5 seconds while the panel is open or the Mac is warm or hot, and every 10 seconds while cool and hidden. Closing the panel pauses SwiftUI view updates, 1-second freshness ticks, and the outside-click monitor. Each SMC connection caches unsupported keys and static fan bounds to avoid repeated failing kernel calls.
-
-Short-lived processes can exit between samples, and macOS restricts access to some processes. A numeric-only `/bin/ps` fallback reads PIDs, CPU counters, and start dates with a 2-second deadline, never command lines. Wake clears old history and process evidence. Graphics activity comes from the GPU driver and cannot attribute work to a specific app or browser tab. Missing readings stay unavailable, never zero or guessed.
-
-## Tests and CI
+## Tests
 
 ```sh
 sh scripts/check.sh
 ```
 
-This script runs C SMC decoder tests, Swift 6 logic tests, native UI sizing checks in light and dark appearance, the strict release build, signature verification, and live diagnostic validation.
+Run `sh scripts/test.sh` to skip rebuilding the app bundle, or `.build/HeatWatch.app/Contents/MacOS/HeatWatch --diagnose --samples 4` for raw snapshots. Read [docs/testing.md](docs/testing.md) for the CI matrix and manual checks.
 
-GitHub Actions checks release tags on macOS 26 for both Apple silicon and Intel. The app still supports macOS 14 or later. Only Apple silicon runners run the native UI checks. Hosted Macs may lack sensors. See the [testing guide](docs/testing.md) for runner coverage and manual checks.
-
-To run deterministic and UI tests without rebuilding the app bundle:
-
-```sh
-sh scripts/test.sh
-```
-
-To print raw diagnostic snapshots without opening the UI:
-
-```sh
-.build/HeatWatch.app/Contents/MacOS/HeatWatch --diagnose --samples 4
-```
-
-## Contributing and documentation
+## Documentation
 
 - [Contributing](CONTRIBUTING.md)
-- [Domain glossary](GLOSSARY.md)
-- [Architecture and measurement rules](docs/architecture.md)
-- [Automated and manual testing](docs/testing.md)
-- [Release checklist](docs/releasing.md)
+- [Security and privacy](SECURITY.md)
+- [Glossary](GLOSSARY.md)
+- [Architecture](docs/architecture.md)
+- [Testing](docs/testing.md)
+- [Performance](docs/performance.md)
+- [Releasing](docs/releasing.md)
 - [Agent skill](skills/heatwatch/SKILL.md)
-- [Bug reports and feature requests](https://github.com/oddsdefier/heatwatch/issues)
+- [Issues](https://github.com/oddsdefier/heatwatch/issues)
 
 ## Sensor references
 
-HeatWatch implements its own SMC reader and bundles none of these projects:
+HeatWatch uses its own AppleSMC reader and bundles none of these projects:
 
 - [macmon SMC protocol reference](https://github.com/vladkens/macmon/blob/main/src_lib/sources.rs)
 - [Stats sensor catalog](https://github.com/exelban/stats/blob/master/Modules/Sensors/values.swift)
@@ -151,4 +121,4 @@ HeatWatch implements its own SMC reader and bundles none of these projects:
 
 ## License
 
-[MIT](LICENSE). Copyright (c) 2026 oddsdefier.
+[MIT](LICENSE). Copyright 2026 oddsdefier.
