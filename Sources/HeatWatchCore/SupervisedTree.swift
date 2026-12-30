@@ -7,7 +7,6 @@ public final class SupervisedTree: @unchecked Sendable {
     private enum PGIDOwner {
         case pendingRoot
         case leader(UInt64)
-        case leaderless
     }
 
     private let rootPID: Int32
@@ -118,23 +117,14 @@ public final class SupervisedTree: @unchecked Sendable {
 
         knownTargets = knownTargets.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
         var membersByPGID: [Int32: [ProcessTreeNode]] = [:]
-        var liveNodesByTarget: [ProcessTarget: ProcessTreeNode] = [:]
-        liveNodesByTarget.reserveCapacity(filteredNodes.count)
         for node in filteredNodes where node.pid > 1 && node.pid != selfPID {
-            liveNodesByTarget[ProcessTarget(pid: node.pid, birth: node.birth)] = node
             if node.pgid > 1 && node.pgid != selfPGID {
                 membersByPGID[node.pgid, default: []].append(node)
             }
         }
-        for target in knownTargets {
-            if let node = liveNodesByTarget[target], node.pgid > 1, node.pgid != selfPGID,
-               ownedPGIDLeaders[node.pgid] == nil {
-                ownedPGIDLeaders[node.pgid] = rawBirthByPID[node.pgid].map(PGIDOwner.leader) ?? .leaderless
-            }
-        }
 
-        // Retain a tracked PGID while its leader is alive (matching birth) or while it remains a
-        // non-empty leaderless group without PID reuse; drop empty or recycled groups immediately.
+        // Retain only PGIDs owned by a verified tree leader (while the leader lives with matching birth,
+        // or while its leaderless group still has members without PID reuse). Never claim outside PGIDs.
         ownedPGIDLeaders = ownedPGIDLeaders.filter { pgid, owner in
             guard pgid > 1 && pgid != selfPGID else { return false }
             switch owner {
@@ -146,11 +136,6 @@ public final class SupervisedTree: @unchecked Sendable {
                 }
                 if adapter.isAlive(pid: pgid, birth: leaderBirth) {
                     return true
-                }
-                return !(membersByPGID[pgid]?.isEmpty ?? true)
-            case .leaderless:
-                if rawBirthByPID[pgid] != nil {
-                    return false
                 }
                 return !(membersByPGID[pgid]?.isEmpty ?? true)
             }

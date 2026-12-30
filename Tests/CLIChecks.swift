@@ -217,6 +217,27 @@ enum CLIChecks {
         leaderlessTree.terminate()
         precondition(leaderlessLog.signals == [60: [SIGCONT, SIGTERM], 63: [SIGCONT, SIGTERM]],
                      "Leaderless child-led PGID surviving without PID reuse must still be terminated: \(leaderlessLog.signals)")
+
+        // Outside PGID safety: a tracked worker joining an unrelated process group (PGID 70) must never claim PGID 70.
+        let outsidePGIDLog = TreeLog([
+            ProcessTreeNode(pid: 60, ppid: 50, pgid: 60, birth: 6),
+            ProcessTreeNode(pid: 61, ppid: 60, pgid: 60, birth: 7),
+            ProcessTreeNode(pid: 70, ppid: 1, pgid: 70, birth: 20),
+            ProcessTreeNode(pid: 71, ppid: 70, pgid: 70, birth: 21)
+        ])
+        let outsidePGIDTree = SupervisedTree(rootPID: 60, adapter: outsidePGIDLog) { outsidePGIDLog.nodes }
+        precondition(outsidePGIDTree.setPaused(true))
+        // Worker 61 joins unrelated PGID 70. Subsequent operations must only signal 60 and 61, never 70 or 71.
+        outsidePGIDLog.nodes = [
+            ProcessTreeNode(pid: 60, ppid: 50, pgid: 60, birth: 6),
+            ProcessTreeNode(pid: 61, ppid: 60, pgid: 70, birth: 7),
+            ProcessTreeNode(pid: 70, ppid: 1, pgid: 70, birth: 20),
+            ProcessTreeNode(pid: 71, ppid: 70, pgid: 70, birth: 21)
+        ]
+        outsidePGIDLog.signals = [:]
+        outsidePGIDTree.terminate()
+        precondition(outsidePGIDLog.signals == [60: [SIGCONT, SIGTERM], 61: [SIGCONT, SIGTERM]],
+                     "Joining an unrelated PGID must never pull external group members into the supervised tree: \(outsidePGIDLog.signals)")
     }
 
     static func run() {
