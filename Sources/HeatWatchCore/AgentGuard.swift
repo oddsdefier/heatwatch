@@ -49,11 +49,15 @@ public final class AgentGuard {
     /// Reverses one logged automatic action. Manual throttles stay in place.
     public func undo(eventID: Int) async {
         await serialized { [self] in
-            guard let undo = log.events.first(where: { $0.id == eventID })?.undo else { return }
+            guard !isShutDown else { return }
+            guard let event = log.events.first(where: { $0.id == eventID }), let undo = event.undo else { return }
             let outcome: PauseOutcome
             switch undo {
             case .unthrottle(let control):
                 outcome = await controller.unthrottleTree(ProcessScope(control), onlyAutomatic: true)
+                if outcome != .failed, let agentID = event.agentID {
+                    engine.noteManualUndo(agentID: agentID)
+                }
             case .resume(let target):
                 outcome = await controller.resumeTree(root: target)
             }
@@ -63,7 +67,11 @@ public final class AgentGuard {
 
     /// Restarts the heat timers after sleep. Active throttles stay on record.
     public func handleWake() {
-        engine.resetTimers()
+        let previous = tail
+        tail = Task { @MainActor [weak self] in
+            await previous?.value
+            self?.engine.resetTimers()
+        }
     }
 
     /// Lifts every automatic throttle and refuses further work. Call it once before the app quits.
@@ -137,8 +145,9 @@ public struct AgentGuardEngine: Sendable {
     private var coolSince: Date?
     private var lastEvaluated: Date?
     public private(set) var autoThrottledAgentIDs: Set<String> = []
-    private var pauseBlockedUntil: [Int32: Date] = [:]
+    private var pauseBlockedUntil: [ProcessTarget: Date] = [:]
     private var throttleBlockedUntil: [String: Date] = [:]
+    private var pendingManualUndoAgentIDs: Set<String> = []
     /// Set while macOS still holds an automatic throttle that a restore could not lift.
     private var restoreRetryAt: Date?
 
@@ -151,17 +160,35 @@ public struct AgentGuardEngine: Sendable {
         lastEvaluated = nil
     }
 
+    /// Syncs state after a user manually undoes an automatic throttle, avoiding immediate re-throttle.
+    /// Anchors to the sample clock (`lastEvaluated`, or the next evaluation if nil) so an in-flight
+    /// sample with an older timestamp cannot outpace wall-clock `Date()` and evict the cooldown.
+    public mutating func noteManualUndo(agentID: String, at now: Date? = nil) {
+        autoThrottledAgentIDs.remove(agentID)
+        if let base = now ?? lastEvaluated {
+            pendingManualUndoAgentIDs.remove(agentID)
+            throttleBlockedUntil[agentID] = base.addingTimeInterval(Self.refusedRetrySeconds)
+        } else {
+            pendingManualUndoAgentIDs.insert(agentID)
+        }
+    }
+
     /// Feeds back what macOS did, so a refused action stays pending and runs again later.
     public mutating func report(_ action: AgentGuardAction, result: GuardActionResult, at now: Date) {
         let retryAt = now.addingTimeInterval(Self.refusedRetrySeconds)
         switch (action, result) {
         case (_, .process(.changed)):
             break
-        case (.throttleAgent(let agentID, _, _), .process):
+        case (.throttleAgent(let agentID, _, _), .process(.alreadyExited)):
+            autoThrottledAgentIDs.remove(agentID)
+            throttleBlockedUntil.removeValue(forKey: agentID)
+        case (.throttleAgent(let agentID, _, _), .process(.failed)):
             autoThrottledAgentIDs.remove(agentID)
             throttleBlockedUntil[agentID] = retryAt
-        case (.pauseDetachedWorker(let pid, _, _), .process):
-            pauseBlockedUntil[pid] = retryAt
+        case (.pauseDetachedWorker(let pid, let birth, _), .process(.alreadyExited)):
+            pauseBlockedUntil.removeValue(forKey: ProcessTarget(pid: pid, birth: birth))
+        case (.pauseDetachedWorker(let pid, let birth, _), .process(.failed)):
+            pauseBlockedUntil[ProcessTarget(pid: pid, birth: birth)] = retryAt
         case (.restoreAutoThrottledAgents, .restored(_, let remaining)):
             restoreRetryAt = remaining > 0 ? retryAt : nil
         default:
@@ -180,14 +207,32 @@ public struct AgentGuardEngine: Sendable {
     ) -> [AgentGuardAction] {
         let snapshot = observation.snapshot
         let now = snapshot.date
+        if !pendingManualUndoAgentIDs.isEmpty {
+            let until = now.addingTimeInterval(Self.refusedRetrySeconds)
+            for agentID in pendingManualUndoAgentIDs {
+                throttleBlockedUntil[agentID] = until
+            }
+            pendingManualUndoAgentIDs.removeAll()
+        }
+        if !throttleBlockedUntil.isEmpty {
+            throttleBlockedUntil = throttleBlockedUntil.filter {
+                Self.isBlocked(until: $0.value, now: now, limit: Self.refusedRetrySeconds)
+            }
+        }
+        if !pauseBlockedUntil.isEmpty {
+            pauseBlockedUntil = pauseBlockedUntil.filter {
+                Self.isBlocked(until: $0.value, now: now, limit: Self.orphanPauseCooldownSeconds)
+            }
+        }
         if let prev = lastEvaluated, now < prev || now.timeIntervalSince(prev) > 60 {
             hotSince = nil
             coolSince = nil
         }
         lastEvaluated = now
-        let restoreIsDue = restoreRetryAt.map {
+        let retryDue = restoreRetryAt.map {
             !Self.isBlocked(until: $0, now: now, limit: Self.refusedRetrySeconds)
-        } ?? !autoThrottledAgentIDs.isEmpty
+        } ?? false
+        let restoreIsDue = !autoThrottledAgentIDs.isEmpty || retryDue
 
         var actions: [AgentGuardAction] = []
 
@@ -217,21 +262,18 @@ public struct AgentGuardEngine: Sendable {
             }
 
             if shouldThrottleNow {
-                throttleBlockedUntil = throttleBlockedUntil.filter {
-                    Self.isBlocked(until: $0.value, now: now, limit: Self.refusedRetrySeconds)
-                }
                 for agent in snapshot.agents
-                where agent.effectiveCPU >= Self.agentThrottleCPU && !settings.exemptNames.contains(agent.name) {
+                where agent.effectiveCPU.isFinite && agent.effectiveCPU >= Self.agentThrottleCPU
+                    && !settings.exemptNames.contains(agent.name) {
                     let ctrl = observation.controls.agentControl(for: agent.id)
-                    guard ctrl.isOwnUser, !ctrl.isSystem, !ctrl.isStopped else { continue }
-                    guard !ctrl.rootPIDs.isEmpty || ctrl.primaryPID != nil else { continue }
+                    guard !ctrl.isStopped, RowActionPolicy(control: ctrl).canThrottle else { continue }
                     if throttleBlockedUntil[agent.id] == nil, autoThrottledAgentIDs.insert(agent.id).inserted {
                         actions.append(.throttleAgent(agentID: agent.id, name: agent.name, control: ctrl))
                     }
                 }
             } else if restoreIsDue {
                 let isCoolEnough = snapshot.thermalState == .normal
-                    && (snapshot.cpuTemperature.map { $0 < Self.coolRestoreTempC } ?? false)
+                    && (snapshot.cpuTemperature.map { $0.isFinite && $0 >= 10 && $0 < Self.coolRestoreTempC } ?? false)
                 if isCoolEnough {
                     if coolSince == nil || now < coolSince! { coolSince = now }
                     if now.timeIntervalSince(coolSince!) >= Self.coolRestoreDelaySeconds {
@@ -246,15 +288,16 @@ public struct AgentGuardEngine: Sendable {
         }
 
         if settings.autoPauseDetachedAgentWorkers {
-            pauseBlockedUntil = pauseBlockedUntil.filter {
-                Self.isBlocked(until: $0.value, now: now, limit: Self.orphanPauseCooldownSeconds)
-            }
+            let selfPID = ProcessInfo.processInfo.processIdentifier
             for orphan in snapshot.orphanedProcesses
-            where orphan.burnSeconds >= Self.orphanAutoPauseBurnSeconds && !settings.exemptNames.contains(orphan.name) {
+            where orphan.burnSeconds.isFinite && orphan.burnSeconds >= Self.orphanAutoPauseBurnSeconds
+                && !settings.exemptNames.contains(orphan.name) {
                 let pCtrl = observation.controls.processControl(for: orphan.pid)
-                guard pCtrl.isOwnUser, !pCtrl.isSystem, !pCtrl.isStopped, pCtrl.bsdBirth != 0 else { continue }
-                if pauseBlockedUntil[orphan.pid] == nil {
-                    pauseBlockedUntil[orphan.pid] = now.addingTimeInterval(Self.orphanPauseCooldownSeconds)
+                guard orphan.pid > 1, orphan.pid != selfPID,
+                      pCtrl.isOwnUser, !pCtrl.isSystem, !pCtrl.isStopped, pCtrl.bsdBirth != 0 else { continue }
+                let target = ProcessTarget(pid: orphan.pid, birth: pCtrl.bsdBirth)
+                if pauseBlockedUntil[target] == nil {
+                    pauseBlockedUntil[target] = now.addingTimeInterval(Self.orphanPauseCooldownSeconds)
                     actions.append(.pauseDetachedWorker(pid: orphan.pid, birth: pCtrl.bsdBirth, name: orphan.name))
                 }
             }
@@ -285,6 +328,7 @@ public struct GuardEvent: Identifiable, Equatable, Sendable {
     public let kind: Kind
     public let target: String
     public let pid: Int32?
+    internal let agentID: String?
     public let trigger: String
     public internal(set) var outcome: String
     public internal(set) var undo: GuardUndo?
@@ -324,19 +368,22 @@ public struct GuardActivityLog: Equatable, Sendable {
         let kind: GuardEvent.Kind
         let target: String
         let pid: Int32?
+        let agentID: String?
         let trigger: String
         var undo: GuardUndo?
         switch action {
-        case .throttleAgent(let agentID, let name, let control):
+        case .throttleAgent(let id, let name, let control):
             kind = .throttled
             target = name
             pid = control.primaryPID
-            trigger = Self.throttleTrigger(agentID: agentID, snapshot: snapshot)
+            agentID = id
+            trigger = Self.throttleTrigger(agentID: id, snapshot: snapshot)
             undo = .unthrottle(control)
         case .restoreAutoThrottledAgents:
             kind = .restored
             target = "All auto-throttled agents"
             pid = nil
+            agentID = nil
             trigger = settings.autoThrottleHotAgents
                 ? "Cooled below \(Int(AgentGuardEngine.coolRestoreTempC))°C for \(Int(AgentGuardEngine.coolRestoreDelaySeconds))s with normal heat pressure."
                 : "Auto-throttle turned off."
@@ -350,8 +397,11 @@ public struct GuardActivityLog: Equatable, Sendable {
             kind = .paused
             target = name
             pid = workerPID
+            agentID = nil
             let burn = snapshot.orphanedProcesses.first { $0.pid == workerPID }?.burnSeconds
-            trigger = "Detached. Used \(Int(burn ?? AgentGuardEngine.orphanAutoPauseBurnSeconds))s of CPU (limit \(Int(AgentGuardEngine.orphanAutoPauseBurnSeconds))s)."
+            let safeBurn = burn.flatMap { ThermalAssessment.safeInt($0, rounded: false) }
+                ?? Int(AgentGuardEngine.orphanAutoPauseBurnSeconds)
+            trigger = "Detached. Used \(safeBurn)s of CPU (limit \(Int(AgentGuardEngine.orphanAutoPauseBurnSeconds))s)."
             undo = .resume(ProcessTarget(pid: workerPID, birth: birth))
         }
         let outcome: String
@@ -375,14 +425,18 @@ public struct GuardActivityLog: Equatable, Sendable {
             outcome = parts.isEmpty ? "Nothing left to restore." : parts.joined(separator: " ")
             refused = count == 0 && remaining > 0
         }
-        if refused,
-           let last = events.first(where: { $0.kind == kind && $0.target == target && $0.pid == pid }),
-           last.outcome == outcome {
-            return
+        if refused {
+            for existing in events {
+                if kind == .throttled && existing.kind == .restored { break }
+                if existing.kind == kind && existing.target == target && existing.pid == pid {
+                    if existing.failed && existing.outcome == outcome { return }
+                    break
+                }
+            }
         }
         events.insert(
             GuardEvent(
-                id: nextID, date: snapshot.date, kind: kind, target: target, pid: pid,
+                id: nextID, date: snapshot.date, kind: kind, target: target, pid: pid, agentID: agentID,
                 trigger: trigger, outcome: outcome, undo: undo, undoneAt: nil, failed: refused
             ),
             at: 0
@@ -419,7 +473,9 @@ public struct GuardActivityLog: Equatable, Sendable {
         case .warning, .critical:
             heat = "Heat pressure \(snapshot.thermalState.rawValue.lowercased())"
         default:
-            let temp = snapshot.cpuTemperature.map { String(format: "%.0f°C", $0) } ?? "temperature unavailable"
+            let temp = snapshot.cpuTemperature.flatMap {
+                $0.isFinite && $0 >= 10 && $0 < 150 ? String(format: "%.0f°C", $0) : nil
+            } ?? "temperature unavailable"
             heat = "CPU hot for \(Int(AgentGuardEngine.hotThrottleDelaySeconds))s+ (\(temp))"
         }
         return "\(heat). \(load); limit \(Int(AgentGuardEngine.agentThrottleCPU))%."

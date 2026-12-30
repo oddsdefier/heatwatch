@@ -207,8 +207,11 @@ public final class RowActionProgress {
     public func settle(_ token: Token) async {
         guard token == self.token else { return }
         cancelTasks()
+        forceEscalation = nil
+        current?.canForceEscalate = false
         guard let shownAt = spinnerShownAt else { return }
-        let left = Self.spinnerMinimumSeconds - (clock.nowSeconds() - shownAt)
+        let elapsed = max(0, clock.nowSeconds() - shownAt)
+        let left = Self.spinnerMinimumSeconds - elapsed
         if left > 0 { await clock.sleep(seconds: left) }
         if token == self.token { spinnerShownAt = nil }
     }
@@ -230,8 +233,10 @@ public final class RowActionProgress {
     /// Runs the force action. Returns false when the current action has none.
     @discardableResult
     public func escalate() -> Bool {
-        guard let forceEscalation else { return false }
-        forceEscalation()
+        guard let action = forceEscalation else { return false }
+        forceEscalation = nil
+        current?.canForceEscalate = false
+        action()
         return true
     }
 
@@ -265,11 +270,27 @@ public struct RowActionPolicy: Equatable, Sendable {
         throttledPIDs: Set<Int32> = [],
         selfPID: Int32 = ProcessInfo.processInfo.processIdentifier
     ) {
-        let pids = Set(control.rootPIDs).union(instancePIDs).union([control.primaryPID].compactMap { $0 })
         let isAllowed = control.isOwnUser && !control.isSystem
-        canSignal = isAllowed && control.primaryBSDBirth != 0
-            && (control.primaryPID.map { $0 > 1 && $0 != selfPID } ?? false)
-        canThrottle = isAllowed && pids.contains { $0 > 1 && $0 != selfPID }
-        isThrottled = !pids.isDisjoint(with: throttledPIDs)
+        let validPrimary = control.primaryPID.map { $0 > 1 && $0 != selfPID } ?? false
+        canSignal = isAllowed && control.primaryBSDBirth != 0 && validPrimary
+
+        var hasActionablePID = validPrimary
+        if !hasActionablePID {
+            hasActionablePID = control.rootPIDs.contains { $0 > 1 && $0 != selfPID }
+                || instancePIDs.contains { $0 > 1 && $0 != selfPID }
+        }
+        canThrottle = isAllowed && hasActionablePID
+
+        var throttled = false
+        if isAllowed && !throttledPIDs.isEmpty {
+            if let pid = control.primaryPID, pid > 1, pid != selfPID, throttledPIDs.contains(pid) {
+                throttled = true
+            } else if control.rootPIDs.contains(where: { $0 > 1 && $0 != selfPID && throttledPIDs.contains($0) }) {
+                throttled = true
+            } else if instancePIDs.contains(where: { $0 > 1 && $0 != selfPID && throttledPIDs.contains($0) }) {
+                throttled = true
+            }
+        }
+        isThrottled = throttled
     }
 }
