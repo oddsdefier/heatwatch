@@ -13,34 +13,69 @@ final class Preferences: ObservableObject {
     var onAlertsEnabled: (() -> Void)?
 
     @Published var temperatureUnit: TemperatureUnit {
-        didSet { defaults.set(temperatureUnit.rawValue, forKey: Keys.unit) }
+        didSet {
+            guard temperatureUnit != oldValue else { return }
+            defaults.set(temperatureUnit.rawValue, forKey: Keys.unit)
+        }
     }
     @Published var menuBarStyle: MenuBarStyle {
-        didSet { defaults.set(menuBarStyle.rawValue, forKey: Keys.menuBarStyle) }
+        didSet {
+            guard menuBarStyle != oldValue else { return }
+            defaults.set(menuBarStyle.rawValue, forKey: Keys.menuBarStyle)
+        }
     }
     @Published var samplingProfile: SamplingProfile {
-        didSet { defaults.set(samplingProfile.rawValue, forKey: Keys.samplingProfile) }
+        didSet {
+            guard samplingProfile != oldValue else { return }
+            defaults.set(samplingProfile.rawValue, forKey: Keys.samplingProfile)
+        }
     }
     @Published var normalizeCPUByChip: Bool {
-        didSet { defaults.set(normalizeCPUByChip, forKey: Keys.normalizeCPU) }
+        didSet {
+            guard normalizeCPUByChip != oldValue else { return }
+            defaults.set(normalizeCPUByChip, forKey: Keys.normalizeCPU)
+        }
     }
     @Published var alertsEnabled: Bool {
         didSet {
+            guard alertsEnabled != oldValue else { return }
             defaults.set(alertsEnabled, forKey: Keys.alertsEnabled)
             if alertsEnabled { onAlertsEnabled?() }
         }
     }
     @Published var autoThrottleHotAgents: Bool {
-        didSet { defaults.set(autoThrottleHotAgents, forKey: Keys.autoThrottleHotAgents) }
+        didSet {
+            guard autoThrottleHotAgents != oldValue else { return }
+            defaults.set(autoThrottleHotAgents, forKey: Keys.autoThrottleHotAgents)
+        }
     }
     @Published var autoPauseDetachedAgentWorkers: Bool {
-        didSet { defaults.set(autoPauseDetachedAgentWorkers, forKey: Keys.autoPauseDetachedAgentWorkers) }
+        didSet {
+            guard autoPauseDetachedAgentWorkers != oldValue else { return }
+            defaults.set(autoPauseDetachedAgentWorkers, forKey: Keys.autoPauseDetachedAgentWorkers)
+        }
     }
     @Published var guardExemptNames: Set<String> {
-        didSet { defaults.set(guardExemptNames.sorted(), forKey: Keys.guardExemptNames) }
+        didSet {
+            let cleaned = Self.sanitizeExemptNames(guardExemptNames)
+            if cleaned != guardExemptNames {
+                guardExemptNames = cleaned
+                return
+            }
+            guard guardExemptNames != oldValue else { return }
+            defaults.set(guardExemptNames.sorted(), forKey: Keys.guardExemptNames)
+        }
     }
     @Published var historyMinutes: Int {
-        didSet { defaults.set(historyMinutes, forKey: Keys.historyMinutes) }
+        didSet {
+            let clamped = historyMinutes == 60 ? 60 : 10
+            if clamped != historyMinutes {
+                historyMinutes = clamped
+                return
+            }
+            guard historyMinutes != oldValue else { return }
+            defaults.set(historyMinutes, forKey: Keys.historyMinutes)
+        }
     }
     @Published var launchAtLogin: Bool {
         didSet {
@@ -84,13 +119,16 @@ final class Preferences: ObservableObject {
         self.alertsEnabled = defaults.bool(forKey: Keys.alertsEnabled)
         self.autoThrottleHotAgents = defaults.bool(forKey: Keys.autoThrottleHotAgents)
         self.autoPauseDetachedAgentWorkers = defaults.bool(forKey: Keys.autoPauseDetachedAgentWorkers)
-        self.guardExemptNames = Set(defaults.stringArray(forKey: Keys.guardExemptNames) ?? [])
+        self.guardExemptNames = Self.sanitizeExemptNames(defaults.stringArray(forKey: Keys.guardExemptNames) ?? [])
         let savedMinutes = defaults.integer(forKey: Keys.historyMinutes)
         self.historyMinutes = savedMinutes == 60 ? 60 : 10
         if hasAppBundle {
-            self.launchAtLogin = SMAppService.mainApp.status == .enabled
+            let status = SMAppService.mainApp.status
+            self.launchAtLogin = status == .enabled
+            self.launchAtLoginIssue = status == .requiresApproval ? Self.approvalIssue : nil
         } else {
             self.launchAtLogin = false
+            self.launchAtLoginIssue = nil
         }
     }
 
@@ -100,7 +138,10 @@ final class Preferences: ObservableObject {
         guard hasAppBundle else { return }
         let status = SMAppService.mainApp.status
         let actual = status == .enabled
-        launchAtLoginIssue = status == .requiresApproval ? Self.approvalIssue : nil
+        let nextIssue = status == .requiresApproval ? Self.approvalIssue : nil
+        if launchAtLoginIssue != nextIssue {
+            launchAtLoginIssue = nextIssue
+        }
         if launchAtLogin != actual {
             syncingLoginItem = true
             launchAtLogin = actual
@@ -110,13 +151,27 @@ final class Preferences: ObservableObject {
 
     private static let approvalIssue = "Allow HeatWatch in System Settings > General > Login Items."
 
+    private static func sanitizeExemptNames(_ names: some Sequence<String>) -> Set<String> {
+        var result: Set<String> = []
+        for raw in names {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { result.insert(trimmed) }
+        }
+        return result
+    }
+
     private func applyLaunchAtLogin(_ enabled: Bool) {
+        let currentStatus = SMAppService.mainApp.status
         var failed = false
         do {
             if enabled {
-                try SMAppService.mainApp.register()
+                if currentStatus != .enabled {
+                    try SMAppService.mainApp.register()
+                }
             } else {
-                try SMAppService.mainApp.unregister()
+                if currentStatus != .notRegistered {
+                    try SMAppService.mainApp.unregister()
+                }
             }
         } catch {
             failed = true
@@ -233,6 +288,14 @@ final class NotificationAdapter: NSObject, UNUserNotificationCenterDelegate {
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
@@ -248,10 +311,13 @@ final class NotificationAdapter: NSObject, UNUserNotificationCenterDelegate {
         }()
         if let kind,
            let pidInt = userInfo["pid"] as? Int,
+           let pid = Int32(exactly: pidInt),
+           pid > 1,
            let birthString = userInfo["birth"] as? String,
-           let birth = UInt64(birthString) {
-            let name = (userInfo["name"] as? String) ?? "Process \(pidInt)"
-            let req = NotificationActionRequest(kind: kind, pid: Int32(pidInt), birth: birth, name: name)
+           let birth = UInt64(birthString),
+           birth != 0 {
+            let name = (userInfo["name"] as? String) ?? "Process \(pid)"
+            let req = NotificationActionRequest(kind: kind, pid: pid, birth: birth, name: name)
             Task { @MainActor [weak self] in
                 self?.onAction?(req)
             }

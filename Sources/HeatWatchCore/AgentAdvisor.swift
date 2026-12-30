@@ -74,17 +74,17 @@ public enum AgentAdvisor {
         isThrottled: Bool = false
     ) -> AgentOptimizationReport {
         let safeWorkers = ThermalAssessment.sustainedWorkers(for: snapshot)
-        let effectiveCPU = agent.effectiveCPU
+        let effectiveCPU = agent.effectiveCPU.isFinite ? max(0, agent.effectiveCPU) : 0
 
         var metrics: [AgentMetric] = [
             AgentMetric(label: "Type", value: agent.kind.rawValue),
             AgentMetric(label: "CPU avg", value: String(format: "%.0f%%", effectiveCPU)),
             AgentMetric(label: "Processes", value: "\(agent.processCount)")
         ]
+        let memText = agent.memoryMB >= 1024
+            ? String(format: "%.1f GB", Double(agent.memoryMB) / 1024.0)
+            : "\(agent.memoryMB) MB"
         if agent.memoryMB > 0 {
-            let memText = agent.memoryMB >= 1024
-                ? String(format: "%.1f GB", Double(agent.memoryMB) / 1024.0)
-                : "\(agent.memoryMB) MB"
             metrics.append(AgentMetric(label: "Memory", value: memText))
         }
         if agent.diskMBPerSec >= 1.0 {
@@ -92,24 +92,29 @@ public enum AgentAdvisor {
         }
         metrics.append(AgentMetric(label: "Safe cap", value: "\(safeWorkers) workers"))
 
+        let highMemPressure = snapshot.memoryPressure.isElevated
         var patterns: [String] = []
         if agent.processCount >= max(4, snapshot.cpuCores) || effectiveCPU >= 150 {
-            patterns.append("High worker fan-out (\(agent.processCount) procs, \(Int(effectiveCPU.rounded()))% CPU).")
+            let cpuInt = ThermalAssessment.safeInt(effectiveCPU) ?? Int.max
+            patterns.append("High worker fan-out (\(agent.processCount) procs, \(cpuInt)% CPU).")
         }
-        if agent.burnSeconds >= 120 {
-            let mins = max(1, Int((agent.burnSeconds / 60).rounded()))
+        if agent.burnSeconds.isFinite && agent.burnSeconds >= 120 {
+            let mins = max(1, ThermalAssessment.safeInt(agent.burnSeconds / 60) ?? Int.max)
             patterns.append("Sustained heavy CPU activity for ~\(mins)m.")
         }
-        if snapshot.memoryPressure != .normal && agent.memoryMB >= 1024 {
-            patterns.append("Large footprint (\(agent.memoryMB) MB) during \(snapshot.memoryPressure.rawValue.lowercased()) memory pressure.")
+        if highMemPressure && agent.memoryMB >= 1024 {
+            patterns.append("Large footprint (\(memText)) during \(snapshot.memoryPressure.rawValue.lowercased()) memory pressure.")
         } else if agent.kind == .localModel && agent.memoryMB >= 4096 {
             patterns.append("Loaded local model holds ~\(String(format: "%.1f", Double(agent.memoryMB) / 1024.0)) GB RAM.")
         }
         if agent.isOrphaned {
             patterns.append("Detached background child worker still burning CPU.")
         }
-        if snapshot.thermalState.isElevated || (snapshot.cpuTemperature ?? 0) >= HeatStatus.hotThreshold {
-            patterns.append("Active while Mac is thermally stressed (\(snapshot.thermalState.rawValue)).")
+        if snapshot.thermalState.isElevated {
+            patterns.append("Active while macOS heat pressure is \(snapshot.thermalState.rawValue.lowercased()).")
+        } else if let cpuTemp = ThermalAssessment.validTemperature(snapshot.cpuTemperature),
+                  cpuTemp >= HeatStatus.hotThreshold {
+            patterns.append("Active while CPU is hot (\(Int(cpuTemp.rounded()))°C).")
         }
         if isThrottled {
             patterns.append("Currently shifted to Efficiency cores (PRIO_DARWIN_BG).")
@@ -128,7 +133,7 @@ public enum AgentAdvisor {
             if effectiveCPU >= 100 || agent.burnSeconds >= 120 {
                 return "Likely major heat contributor. Cap parallel workers to \(safeWorkers) or shift to E-cores."
             }
-            if snapshot.memoryPressure != .normal && agent.memoryMB >= 1024 {
+            if highMemPressure && agent.memoryMB >= 1024 {
                 return "High memory pressure. Limit concurrent models or workspace watchers."
             }
             return "Healthy thermal headroom. Use a \(safeWorkers)-worker cap to prevent sudden spikes."
@@ -201,7 +206,7 @@ public enum AgentAdvisor {
             items.append(AgentAdviceItem(
                 id: "llm-threads",
                 title: "Cap inference threads to \(safeWorkers)",
-                detail: "Use -t \(safeWorkers) (P-core count) and keep one loaded model to curb sustained die heat."
+                detail: "Cap inference threads to \(safeWorkers) and keep one loaded model to curb sustained die heat."
             ))
             items.append(AgentAdviceItem(
                 id: "llm-wrapper",
@@ -215,7 +220,7 @@ public enum AgentAdvisor {
                 items.append(AgentAdviceItem(
                     id: "cli-wrapper",
                     title: "Wrap sessions in heatwatch run",
-                    detail: "Run under heatwatch run --max-temp 85 to auto-shift hot child builds onto E-cores."
+                    detail: "Run under \(runCommand) to shift hot builds to E-cores and pause above the limit."
                 ))
                 items.append(AgentAdviceItem(
                     id: "cli-jobs",
@@ -244,12 +249,13 @@ public enum AgentAdvisor {
             }
         }
 
-        if snapshot.charging == true && (snapshot.batteryTemperature ?? 0) >= 38 {
-            items.append(AgentAdviceItem(
+        if snapshot.charging == true, let batt = ThermalAssessment.validTemperature(snapshot.batteryTemperature),
+           batt >= 38 {
+            items.insert(AgentAdviceItem(
                 id: "charging-heat",
                 title: "Avoid peak bursts while fast-charging",
                 detail: "Battery is warm while charging; E-core mode lowers combined chassis heat."
-            ))
+            ), at: min(1, items.count))
         }
 
         return Array(items.prefix(3))

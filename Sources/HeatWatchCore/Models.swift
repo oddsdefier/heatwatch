@@ -58,6 +58,10 @@ public enum MemoryPressure: String, Codable, CaseIterable, Equatable, Sendable {
         default: self = .unavailable
         }
     }
+
+    public var isElevated: Bool {
+        self == .warning || self == .critical
+    }
 }
 
 public struct SensorReading: Codable, Identifiable, Equatable, Sendable {
@@ -90,9 +94,23 @@ public enum SubsystemRole: String, Codable, CaseIterable, Equatable, Sendable {
         hasGPUClient: Bool,
         gpuPercent: Double
     ) -> SubsystemRole {
+        classify(
+            processName: processName,
+            ownerLower: ownerName.lowercased(),
+            hasGPUClient: hasGPUClient,
+            gpuPercent: gpuPercent
+        )
+    }
+
+    internal static func classify(
+        processName: String,
+        ownerLower: String,
+        hasGPUClient: Bool,
+        gpuPercent: Double
+    ) -> SubsystemRole {
         let lower = processName.lowercased()
-        let ownerLower = ownerName.lowercased()
-        if lower.contains("(gpu)") || (hasGPUClient && lower != ownerLower) || (gpuPercent >= 1.0 && lower.contains("helper")) {
+        let validGPU = gpuPercent.isFinite ? gpuPercent : 0
+        if lower.contains("(gpu)") || (hasGPUClient && lower != ownerLower) || (validGPU >= 1.0 && lower.contains("helper")) {
             return .gpuCompositor
         }
         if lower.contains("renderer") || lower.contains("web content") || lower.contains("webcontent") {
@@ -102,7 +120,7 @@ public enum SubsystemRole: String, Codable, CaseIterable, Equatable, Sendable {
             return .plugin
         }
         if lower == ownerLower {
-            return hasGPUClient && gpuPercent >= 10.0 ? .gpuCompositor : .main
+            return hasGPUClient && validGPU >= 10.0 ? .gpuCompositor : .main
         }
         if lower.contains("helper") {
             return .helper
@@ -573,7 +591,7 @@ public struct ContributorControl: Equatable, Sendable {
            applicationPaths.contains(fromExe) {
             return fromExe
         }
-        return applicationPaths.min { $0.count < $1.count }
+        return applicationPaths.min { $0.count != $1.count ? $0.count < $1.count : $0 < $1 }
     }
 
     public init(
@@ -695,7 +713,7 @@ extension Snapshot {
     /// CPU averages need about this many seconds of samples.
     static let warmUpSeconds = 14.5
 
-    public var isWarmingUp: Bool { evidenceSeconds < Self.warmUpSeconds }
+    public var isWarmingUp: Bool { !(evidenceSeconds >= Self.warmUpSeconds) }
 }
 
 // MARK: Shared pure preference value types
@@ -719,17 +737,30 @@ public enum TemperatureUnit: String, CaseIterable, Equatable, Sendable {
     }
 
     public func format(_ celsius: Double, decimals: Int = 1, includeUnit: Bool = false) -> String {
-        let value = convert(celsius)
         let suffix = includeUnit ? label : "°"
-        if decimals == 0 {
-            return "\(Int(value.rounded()))\(suffix)"
+        guard celsius.isFinite else { return "—\(suffix)" }
+        let value = convert(celsius)
+        guard value.isFinite else { return "—\(suffix)" }
+        let precision = max(0, min(6, decimals))
+        if precision == 0 {
+            let rounded = value.rounded()
+            guard rounded >= Double(Int.min) && rounded < Double(Int.max) else {
+                return "—\(suffix)"
+            }
+            let normalized = rounded == 0 ? 0.0 : rounded
+            return "\(Int(normalized))\(suffix)"
         }
-        return String(format: "%.\(decimals)f%@", value, suffix)
+        let scale = pow(10.0, Double(precision))
+        let normalized = abs(value) * scale < 0.5 ? 0.0 : value
+        return String(format: "%.\(precision)f%@", normalized, suffix)
     }
 
     public func formatSlope(_ celsiusPerMinute: Double) -> String {
+        guard celsiusPerMinute.isFinite else { return "—°/m" }
         let delta = self == .celsius ? celsiusPerMinute : celsiusPerMinute * 9.0 / 5.0
-        return String(format: "%+.1f°/m", delta)
+        guard delta.isFinite else { return "—°/m" }
+        let normalized = abs(delta) < 0.05 ? 0.0 : delta
+        return String(format: "%+.1f°/m", normalized)
     }
 }
 

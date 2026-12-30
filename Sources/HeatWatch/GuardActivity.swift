@@ -39,6 +39,7 @@ struct GuardActivitySection: View {
                 Text("This session")
                     .font(TypeRamp.caption.weight(.medium))
                     .foregroundStyle(Theme.mutedText(scheme))
+                    .accessibilityAddTraits(.isHeader)
                 // The popover owns the only scroll area.
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(expanded.showsAll ? log.events : Array(log.events.prefix(Self.recentCount))) { event in
@@ -130,13 +131,15 @@ struct GuardActivitySection: View {
                     Button(event.kind == .paused ? "Resume" : "Undo") {
                         undo(event.id)
                     }
-                    .help("Undo this action")
+                    .help(event.kind == .paused ? "Resume \(event.target)" : "Undo this action")
                     .accessibilityLabel("\(event.kind == .paused ? "Resume" : "Undo") \(event.target)")
+                    .accessibilityHint(event.kind == .paused ? "Resumes paused processes for \(event.target)" : "Reverses the automatic guardrail action")
                     Button("Always allow") {
                         allow(event.id)
                     }
                     .help("Undo and never act on \(event.target) again")
                     .accessibilityLabel("Always allow \(event.target)")
+                    .accessibilityHint("Exempts \(event.target) from future guardrail actions and reverses this action")
                 }
                 .controlSize(.regular)
                 .padding(.leading, 12)
@@ -154,7 +157,8 @@ struct GuardActivitySection: View {
                 .font(TypeRamp.caption.weight(.medium))
                 .foregroundStyle(Theme.mutedText(scheme))
                 .help("Applies to every process with this name.")
-            ForEach(exemptNames.sorted(), id: \.self) { name in
+                .accessibilityAddTraits(.isHeader)
+            ForEach(exemptNames.sorted { $0.localizedStandardCompare($1) == .orderedAscending }, id: \.self) { name in
                 HStack(spacing: 6) {
                     Text(name)
                         .font(TypeRamp.caption)
@@ -166,11 +170,13 @@ struct GuardActivitySection: View {
                         exemptNames.remove(name)
                     } label: {
                         Image(systemName: "xmark.circle.fill")
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(Theme.mutedText(scheme))
                     .help("Let guardrails act on \(name) again")
                     .accessibilityLabel("Remove exception for \(name)")
+                    .accessibilityHint("Allows automatic guardrails to act on \(name) again")
                 }
             }
         }

@@ -97,10 +97,12 @@ final class AppActions: ObservableObject {
     private var previewTask: Task<Void, Never>?
 
     private var armedExecution: (() -> Void)?
+    private var launchingGracefulAction = false
 
     private var cachedSnapshotDate: Date?
     private var cachedRunningApps: [RunningApp] = []
     private var cachedInstances: [String: [NSRunningApplication]] = [:]
+    private var canonicalPathCache: [String: String] = [:]
 
     init(controller: ProcessController = ProcessController()) {
         self.controller = controller
@@ -170,6 +172,18 @@ final class AppActions: ObservableObject {
         cachedSnapshotDate = nil
         cachedRunningApps = []
         cachedInstances = [:]
+        canonicalPathCache = [:]
+    }
+
+    private func cachedCanonicalPath(for url: URL) -> String {
+        let key = url.standardizedFileURL.path
+        if let hit = canonicalPathCache[key] { return hit }
+        let resolved = LiveProcessAdapter.canonicalPath(url)
+        if canonicalPathCache.count >= 256 {
+            canonicalPathCache.removeAll(keepingCapacity: true)
+        }
+        canonicalPathCache[key] = resolved
+        return resolved
     }
 
     /// Returns outer `.app` instances when running; falls back to nested LoginItem/Helper `.app`s
@@ -179,16 +193,28 @@ final class AppActions: ObservableObject {
         guard let rawPath = control.primaryApplicationPath else { return [] }
         let apps = eligibleRunningApps(for: snapshotDate)
         if snapshotDate != nil, let cached = cachedInstances[rawPath] { return cached }
-        let target = LiveProcessAdapter.canonicalPath(URL(fileURLWithPath: rawPath))
+        var resolvedTarget: String?
         var exactOuter: [NSRunningApplication] = []
         var nested: [NSRunningApplication] = []
+        let rawPrefix = rawPath + "/"
         for app in apps {
-            let matchesRaw = app.path == rawPath || app.path.hasPrefix(rawPath + "/")
-            let candidate = matchesRaw ? app.path : app.canonicalPath
-            let outer = matchesRaw ? rawPath : target
-            if candidate == outer {
+            if app.path == rawPath {
                 exactOuter.append(app.instance)
-            } else if candidate.hasPrefix(outer + "/") {
+                continue
+            }
+            if app.path.hasPrefix(rawPrefix) {
+                nested.append(app.instance)
+                continue
+            }
+            let target = resolvedTarget ?? {
+                let value = cachedCanonicalPath(for: URL(fileURLWithPath: rawPath))
+                resolvedTarget = value
+                return value
+            }()
+            let candidate = cachedCanonicalPath(for: app.bundleURL)
+            if candidate == target {
+                exactOuter.append(app.instance)
+            } else if candidate.hasPrefix(target + "/") {
                 nested.append(app.instance)
             }
         }
@@ -201,7 +227,7 @@ final class AppActions: ObservableObject {
     private func resolveBundleIdentifier(bundlePath: String, instances: [NSRunningApplication]) -> String? {
         if let exact = instances.first(where: {
             guard let url = $0.bundleURL else { return false }
-            return LiveProcessAdapter.canonicalPath(url) == bundlePath
+            return cachedCanonicalPath(for: url) == bundlePath
         }), let id = exact.bundleIdentifier, !id.isEmpty {
             return id
         }
@@ -217,13 +243,22 @@ final class AppActions: ObservableObject {
 
     func show(_ control: ContributorControl) {
         invalidateCache()
-        guard let app = instances(for: control).first(where: { $0.activationPolicy == .regular }) else { return }
+        guard let app = instances(for: control).first(where: { $0.activationPolicy == .regular }) else {
+            showMessage("App already closed.")
+            return
+        }
+        app.unhide()
         app.activate(options: [])
     }
 
     func hide(_ control: ContributorControl) {
         invalidateCache()
-        for app in instances(for: control) where app.activationPolicy == .regular { app.hide() }
+        let regularApps = instances(for: control).filter { $0.activationPolicy == .regular }
+        guard !regularApps.isEmpty else {
+            showMessage("App already closed.")
+            return
+        }
+        for app in regularApps { app.hide() }
     }
 
     func copyPID(_ pid: Int32) {
@@ -236,6 +271,10 @@ final class AppActions: ObservableObject {
     }
 
     func revealBinary(at path: String) {
+        guard FileManager.default.fileExists(atPath: path) else {
+            showMessage("Binary no longer exists on disk.", tone: .warning)
+            return
+        }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
@@ -357,6 +396,16 @@ final class AppActions: ObservableObject {
                     onComplete: onComplete
                 )
             }
+            if !force {
+                if self.launchingGracefulAction {
+                    self.show(.busy(kind), onOffer: offerForce)
+                    return
+                }
+                self.launchingGracefulAction = true
+            }
+            defer {
+                if !force { self.launchingGracefulAction = false }
+            }
             if !force, await controller.isBusy {
                 self.show(.busy(kind), onOffer: offerForce)
                 return
@@ -425,9 +474,24 @@ final class AppActions: ObservableObject {
 
         let isSingleRegular = targets.count == 1 && targets[0].activationPolicy == .regular
         if isSingleRegular {
-            executeQuitApp(rowID: rowID, name: name, control: control, onlyPID: onlyPID, onComplete: onComplete)
+            executeQuitApp(
+                rowID: rowID,
+                name: name,
+                control: control,
+                onlyPID: onlyPID,
+                preloadedInstances: allInstances,
+                onComplete: onComplete
+            )
         } else {
-            armQuitApp(rowID: rowID, name: name, control: control, onlyPID: onlyPID, force: false, onComplete: onComplete)
+            armQuitApp(
+                rowID: rowID,
+                name: name,
+                control: control,
+                onlyPID: onlyPID,
+                force: false,
+                preloadedInstances: allInstances,
+                onComplete: onComplete
+            )
         }
     }
 
@@ -440,15 +504,40 @@ final class AppActions: ObservableObject {
         force: Bool = false,
         onComplete: (() -> Void)? = nil
     ) {
+        armQuitApp(
+            rowID: rowID,
+            name: name,
+            control: control,
+            onlyPID: onlyPID,
+            force: force,
+            preloadedInstances: nil,
+            onComplete: onComplete
+        )
+    }
+
+    private func armQuitApp(
+        rowID: String,
+        name: String,
+        control: ContributorControl,
+        onlyPID: pid_t?,
+        force: Bool,
+        preloadedInstances: [NSRunningApplication]?,
+        onComplete: (() -> Void)?
+    ) {
         disarmInlineAction()
-        invalidateCache()
-        let allInstances = instances(for: control)
+        let allInstances: [NSRunningApplication]
+        if let preloadedInstances {
+            allInstances = preloadedInstances
+        } else {
+            invalidateCache()
+            allInstances = instances(for: control)
+        }
         let targets = allInstances.filter { onlyPID == nil || $0.processIdentifier == onlyPID }
         guard !targets.isEmpty, let rawPath = control.primaryApplicationPath else {
             showMessage("App already closed.")
             return
         }
-        let bundlePath = LiveProcessAdapter.canonicalPath(URL(fileURLWithPath: rawPath))
+        let bundlePath = cachedCanonicalPath(for: URL(fileURLWithPath: rawPath))
         let bundleID = resolveBundleIdentifier(bundlePath: bundlePath, instances: allInstances)
         let includeHelpers = onlyPID == nil || allInstances.count <= targets.count
 
@@ -507,15 +596,38 @@ final class AppActions: ObservableObject {
         onlyPID: pid_t? = nil,
         onComplete: (() -> Void)? = nil
     ) {
+        executeQuitApp(
+            rowID: rowID,
+            name: name,
+            control: control,
+            onlyPID: onlyPID,
+            preloadedInstances: nil,
+            onComplete: onComplete
+        )
+    }
+
+    private func executeQuitApp(
+        rowID: String,
+        name: String,
+        control: ContributorControl,
+        onlyPID: pid_t?,
+        preloadedInstances: [NSRunningApplication]?,
+        onComplete: (() -> Void)?
+    ) {
         disarmInlineAction()
-        invalidateCache()
-        let allInstances = instances(for: control)
+        let allInstances: [NSRunningApplication]
+        if let preloadedInstances {
+            allInstances = preloadedInstances
+        } else {
+            invalidateCache()
+            allInstances = instances(for: control)
+        }
         let targets = allInstances.filter { onlyPID == nil || $0.processIdentifier == onlyPID }
         guard !targets.isEmpty, let rawPath = control.primaryApplicationPath else {
             showMessage("App already closed.")
             return
         }
-        let bundlePath = LiveProcessAdapter.canonicalPath(URL(fileURLWithPath: rawPath))
+        let bundlePath = cachedCanonicalPath(for: URL(fileURLWithPath: rawPath))
         let bundleID = resolveBundleIdentifier(bundlePath: bundlePath, instances: allInstances)
         let includeHelpers = onlyPID == nil || allInstances.count <= targets.count
 
@@ -531,6 +643,12 @@ final class AppActions: ObservableObject {
                     onComplete: onComplete
                 )
             }
+            if self.launchingGracefulAction {
+                self.show(.busy(.quit), onOffer: offerForce)
+                return
+            }
+            self.launchingGracefulAction = true
+            defer { self.launchingGracefulAction = false }
             if await controller.isBusy {
                 self.show(.busy(.quit), onOffer: offerForce)
                 return
@@ -611,7 +729,7 @@ final class AppActions: ObservableObject {
             showMessage("App already closed.")
             return
         }
-        let bundlePath = LiveProcessAdapter.canonicalPath(URL(fileURLWithPath: rawPath))
+        let bundlePath = cachedCanonicalPath(for: URL(fileURLWithPath: rawPath))
         let bundleID = resolveBundleIdentifier(bundlePath: bundlePath, instances: allInstances)
         let includeHelpers = onlyPID == nil || allInstances.count <= targets.count
 
@@ -709,11 +827,11 @@ final class AppActions: ObservableObject {
         }
     }
 
-    /// One running app with its paths. Path lookups touch the disk, so each snapshot does them once.
+    /// One running app with its paths. Canonical path resolution runs lazily only on non-matching paths.
     private struct RunningApp {
         let instance: NSRunningApplication
+        let bundleURL: URL
         let path: String
-        let canonicalPath: String
     }
 
     private func eligibleRunningApps(for snapshotDate: Date?) -> [RunningApp] {
@@ -722,8 +840,7 @@ final class AppActions: ObservableObject {
         }
         let apps = NSWorkspace.shared.runningApplications.filter(eligible).compactMap { app in
             app.bundleURL.map {
-                RunningApp(instance: app, path: $0.standardizedFileURL.path,
-                           canonicalPath: LiveProcessAdapter.canonicalPath($0))
+                RunningApp(instance: app, bundleURL: $0, path: $0.standardizedFileURL.path)
             }
         }
         cachedSnapshotDate = snapshotDate
@@ -742,6 +859,16 @@ final class AppActions: ObservableObject {
         noticeTimer.cancel()
         noticeActionHandler = onAction
         notice = ActionNotice(text: text, tone: tone, action: action, dismissible: true)
+        if !currentHolds.contains(.panelHidden) {
+            NSAccessibility.post(
+                element: NSApp as Any,
+                notification: .announcementRequested,
+                userInfo: [
+                    .announcement: text,
+                    .priority: NSAccessibilityPriorityLevel.medium.rawValue
+                ]
+            )
+        }
         guard transient else { return }
         let words = text.split(whereSeparator: \.isWhitespace).count
         let minDuration = action != nil ? 6.0 : 4.0
@@ -754,6 +881,7 @@ final class AppActions: ObservableObject {
 
     private func eligible(_ app: NSRunningApplication) -> Bool {
         guard !app.isTerminated,
+              app.processIdentifier > 1,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               let id = app.bundleIdentifier, !id.isEmpty,
               let url = app.bundleURL else { return false }
@@ -771,17 +899,18 @@ final class AppActions: ObservableObject {
               let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return false
         }
+        let modalLayer = Int(CGWindowLevelForKey(.modalPanelWindow))
         for window in info {
             guard let pid = window[kCGWindowOwnerPID as String] as? Int32,
                   pids.contains(pid),
-                  let layer = window[kCGWindowLayer as String] as? Int, layer == 0,
-                  let alpha = window[kCGWindowAlpha as String] as? Double, alpha > 0.01 else {
+                  let layer = window[kCGWindowLayer as String] as? Int,
+                  layer == 0 || layer == modalLayer,
+                  let alpha = window[kCGWindowAlpha as String] as? Double, alpha > 0.01,
+                  let rawBounds = window[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: rawBounds as CFDictionary) else {
                 continue
             }
-            if let bounds = window[kCGWindowBounds as String] as? [String: Any],
-               let width = bounds["Width"] as? Double,
-               let height = bounds["Height"] as? Double,
-               width >= 50, height >= 50 {
+            if bounds.width >= 50, bounds.height >= 50 {
                 return true
             }
         }

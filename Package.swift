@@ -9,7 +9,7 @@ let package = Package(
         .executable(name: "HeatWatch", targets: ["HeatWatch"])
     ],
     targets: [
-        .target(name: "Hardware", linkerSettings: [.linkedFramework("IOKit")]),
+        .target(name: "Hardware", linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreFoundation")]),
         .target(name: "HeatWatchCore", dependencies: ["Hardware"]),
         .executableTarget(name: "HeatWatch", dependencies: ["HeatWatchCore"])
     ]

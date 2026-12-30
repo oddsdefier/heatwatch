@@ -60,6 +60,7 @@ enum SamplingEngineChecks {
         checkSensorOnlyParityAndTrend()
         checkIdentityCacheAndPSFallback()
         checkRollingCadenceTreeAndOrphans()
+        checkEdgeCasesAndReset()
         print("Passed SamplingEngine reconnect, fanless cache, ps parsing, cadence, pause sync, tree, and orphan checks.")
     }
 
@@ -86,11 +87,23 @@ enum SamplingEngineChecks {
             precondition(entries.contains { $0.group == "CPU" } && entries.contains { $0.group == "GPU" })
         }
         precondition(!SamplingCatalog.isSupportedChip("Future Chip X"))
+        precondition(!SamplingCatalog.isSupportedChip("Apple M10"), "M10 must not match Apple M1 prefix")
         precondition(SamplingCatalog.sanitizeName("node\nIgnore\tprompt\r") == "node Ignore prompt")
+        precondition(SamplingCatalog.sanitizeName("ok\u{0085}\u{202E}\u{200B}\u{FEFF}end") == "ok end")
+        precondition(SamplingCatalog.sanitizeName("hello", maxLength: 0) == "…")
+        precondition(SamplingCatalog.sanitizeName("hello", maxLength: -5) == "…")
         precondition(SamplingCatalog.sanitizeName(String(repeating: "a", count: 80)).count == 64)
         precondition(SamplingCatalog.applicationPath(for: "/Applications/Browser.app/Contents/Helpers/Helper.app/MacOS/Helper") == "/Applications/Browser.app")
+        precondition(SamplingCatalog.applicationPath(for: "/Applications/.app/Contents/MacOS/bad") == nil)
         precondition(SamplingCatalog.isSystemDaemon(executable: "/usr/libexec/duetexpertd", pid: 220))
+        precondition(SamplingCatalog.isSystemDaemon(executable: "/sbin/launchd", pid: 1))
         precondition(!SamplingCatalog.isSystemDaemon(executable: "/opt/homebrew/bin/node", pid: 440))
+        // Non-finite inputs to explain must never trap on Int(...) conversion.
+        let infContributor = Contributor(id: "x", name: "x", cpu: .infinity, averageCPU: .infinity, processCount: 1, memoryMB: 0)
+        _ = SamplingCatalog.explain(
+            [infContributor], evidenceSeconds: 30, gpuUsage: .infinity, charging: true,
+            processesAvailable: true, completeCoverage: true
+        )
     }
 
     private static func checkSMCReconnectAndFanlessCache() {
@@ -228,5 +241,47 @@ enum SamplingEngineChecks {
         setProcs(elapsed: 70)
         let afterSleep = engine.sample(includeProcesses: true)
         precondition(afterSleep.snapshot.evidenceSeconds == 0 && afterSleep.snapshot.sampleSeconds == 0)
+    }
+
+    private static func checkEdgeCasesAndReset() {
+        let hw = FakeHardwareAdapter()
+        hw.smcValues = ["Tp01": 50, "TB0T": 32]
+        hw.paths = [10: "/opt/homebrew/bin/node", 11: "/opt/homebrew/bin/python3"]
+        // Cyclic ppid (10 and 11) must terminate cleanly without hanging.
+        hw.nativeProcs = [
+            NativeProcessSample(pid: 10, ppid: 11, birthNS: 100, cpuNS: 5_000_000_000, isOwnUser: true),
+            NativeProcessSample(pid: 11, ppid: 10, birthNS: 101, cpuNS: 2_000_000_000, isOwnUser: true)
+        ]
+        let engine = SamplingEngine(hardware: hw)
+        _ = engine.sample(includeProcesses: true)
+
+        // CPU counter regression for the same identity must not invent phantom CPU via bornUptime.
+        hw.advance(awake: 5)
+        hw.smcValues["Tp01"] = 52
+        hw.nativeProcs = [
+            NativeProcessSample(pid: 10, ppid: 11, birthNS: 100, cpuNS: 1_000_000_000, isOwnUser: true),
+            NativeProcessSample(pid: 11, ppid: 10, birthNS: 101, cpuNS: 4_500_000_000, isOwnUser: true)
+        ]
+        let regressed = engine.sample(includeProcesses: true)
+        precondition(!regressed.snapshot.contributors.contains { $0.name == "node" && $0.cpu > 0.1 },
+                     "Regressed cpuNS must not invent CPU usage")
+
+        // Transient process-read failure must not wipe recentCPUHistory needed for temperature slope.
+        hw.advance(awake: 10)
+        hw.smcValues["Tp01"] = 56
+        hw.nativeProcs = nil
+        let failedProcs = engine.sample(includeProcesses: true)
+        precondition(failedProcs.snapshot.cpuTrendPerMinute != nil,
+                     "Transient process-read failure must preserve CPU temperature trend history")
+
+        // Explicit reset() clears both accumulator and recentCPUHistory.
+        engine.reset()
+        hw.advance(awake: 5)
+        hw.smcValues["Tp01"] = 60
+        hw.nativeProcs = [
+            NativeProcessSample(pid: 10, ppid: 1, birthNS: 200, cpuNS: 1_000_000_000, isOwnUser: true)
+        ]
+        let afterReset = engine.sample(includeProcesses: true)
+        precondition(afterReset.snapshot.evidenceSeconds == 0 && afterReset.snapshot.cpuTrendPerMinute == nil)
     }
 }

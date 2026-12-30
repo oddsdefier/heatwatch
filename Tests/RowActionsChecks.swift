@@ -9,13 +9,35 @@ private final class ManualClock {
     final class Adapter: HoldTimerAdapter, @unchecked Sendable {
         private let lock = NSLock()
         private var now = 0.0
-        private var sleepers: [(due: Double, wake: CheckedContinuation<Void, Never>)] = []
+        private var nextID = 0
+        private var sleepers: [(id: Int, due: Double, wake: CheckedContinuation<Void, Never>)] = []
 
         func nowSeconds() -> Double { lock.withLock { now } }
 
+        var sleeperCount: Int { lock.withLock { sleepers.count } }
+        var totalSleeps: Int { lock.withLock { nextID } }
+
         func sleep(seconds: Double) async {
-            await withCheckedContinuation { wake in
-                lock.withLock { sleepers.append((now + seconds, wake)) }
+            let id = lock.withLock { () -> Int in
+                nextID += 1
+                return nextID
+            }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { wake in
+                    lock.withLock {
+                        if Task.isCancelled {
+                            wake.resume()
+                        } else {
+                            sleepers.append((id, now + seconds, wake))
+                        }
+                    }
+                }
+            } onCancel: {
+                let cancelled = self.lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                    guard let index = self.sleepers.firstIndex(where: { $0.id == id }) else { return nil }
+                    return self.sleepers.remove(at: index).wake
+                }
+                cancelled?.resume()
             }
         }
 
@@ -30,13 +52,29 @@ private final class ManualClock {
         }
     }
 
-    func advance(to time: Double) async {
-        await drain()
-        adapter.advance(to: time)
-        await drain()
+    func waitForSleepers(atLeast count: Int) async {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while adapter.sleeperCount < count, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        precondition(adapter.sleeperCount >= count, "Timed out waiting for \(count) sleepers (have \(adapter.sleeperCount))")
     }
 
-    private func drain() async { for _ in 0..<20 { await Task.yield() } }
+    func waitForTotalSleeps(atLeast total: Int) async {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while adapter.totalSleeps < total, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        precondition(adapter.totalSleeps >= total, "Timed out waiting for total sleeps >= \(total) (have \(adapter.totalSleeps))")
+    }
+
+    func advance(to time: Double, expectingSleepers count: Int = 0) async {
+        if count > 0 {
+            await waitForSleepers(atLeast: count)
+        }
+        adapter.advance(to: time)
+        for _ in 0..<4 { await Task.yield() }
+    }
 }
 
 @MainActor
@@ -82,6 +120,14 @@ enum RowActionsChecks {
         precondition(!busy.isTransient && busy.offer == .forceQuit && !busy.needsRefresh)
         let cancelled = ActionReport.ended(.stop, name: "X", outcome: .cancelled)
         precondition(cancelled.message == nil && cancelled.doneLabel == nil && !cancelled.needsRefresh)
+        let exitedAdjust = ActionReport.adjusted(.throttle, name: "X", outcome: .alreadyExited)
+        precondition(exitedAdjust.message?.contains("already") == true && exitedAdjust.needsRefresh)
+        let quitOpen = ActionReport.ended(.quit, name: "X", outcome: .stillOpen)
+        precondition(quitOpen.offer == .forceQuit && quitOpen.tone == .warning)
+        let forceStopOpen = ActionReport.ended(.forceStop, name: "X", outcome: .stillOpen)
+        precondition(forceStopOpen.offer == .forceStop && forceStopOpen.tone == .warning)
+        let resumed = ActionReport.adjusted(.resume, name: "node", outcome: .changed(count: 1))
+        precondition(resumed.message == "Resumed node." && resumed.tone == .success && resumed.needsRefresh)
     }
 
     private static func checkPolicy() {
@@ -94,11 +140,17 @@ enum RowActionsChecks {
         precondition(policy(tool, instances: [12], throttled: [12]).isThrottled, "A throttled instance must offer restore")
 
         let system = ContributorControl(isSystem: true, primaryPID: 10, primaryBSDBirth: 1, isOwnUser: true)
-        precondition(!policy(system, instances: [10]).canThrottle && !policy(system).canSignal)
+        precondition(!policy(system, instances: [10], throttled: [10]).canThrottle && !policy(system).canSignal)
+        precondition(!policy(system, instances: [10], throttled: [10]).isThrottled, "Disallowed system row must not report isThrottled")
         let otherUser = ContributorControl(primaryPID: 10, primaryBSDBirth: 1, isOwnUser: false)
-        precondition(!policy(otherUser).canThrottle && !policy(otherUser).canSignal)
+        precondition(!policy(otherUser, throttled: [10]).canThrottle && !policy(otherUser).canSignal && !policy(otherUser, throttled: [10]).isThrottled)
         let ownRow = ContributorControl(primaryPID: 99, primaryBSDBirth: 1, isOwnUser: true)
-        precondition(!policy(ownRow).canThrottle && !policy(ownRow).canSignal, "HeatWatch must not act on itself")
+        precondition(!policy(ownRow, throttled: [99]).canThrottle && !policy(ownRow).canSignal && !policy(ownRow, throttled: [99]).isThrottled, "HeatWatch must not act on itself")
+        for invalidPID: Int32 in [0, 1] {
+            let invalid = ContributorControl(primaryPID: invalidPID, primaryBSDBirth: 1, rootPIDs: [invalidPID], isOwnUser: true)
+            precondition(!policy(invalid, throttled: [invalidPID]).canSignal && !policy(invalid, throttled: [invalidPID]).canThrottle && !policy(invalid, throttled: [invalidPID]).isThrottled,
+                         "PID \(invalidPID) must never be actionable or throttled")
+        }
         let unverified = ContributorControl(primaryPID: 10, primaryBSDBirth: 0, isOwnUser: true)
         precondition(!policy(unverified).canSignal, "A signal needs a verified birth time")
         precondition(!policy(ContributorControl(isOwnUser: true)).canThrottle)
@@ -158,28 +210,34 @@ enum RowActionsChecks {
         let progress = RowActionProgress(clock: clock.adapter)
         var forced = 0
         let token = progress.begin(rowID: "a", label: "Stopping…") { forced += 1 }
-        await clock.advance(to: 0.10)
+        await clock.advance(to: 0.10, expectingSleepers: 2)
         precondition(progress.current?.showSpinner == false, "A fast action must not flash a spinner")
         await clock.advance(to: 0.15)
         precondition(progress.current?.showSpinner == true && progress.current?.canForceEscalate == false)
         await clock.advance(to: 1.8)
         precondition(progress.current?.canForceEscalate == true)
         precondition(progress.escalate() && forced == 1)
+        precondition(!progress.escalate() && forced == 1, "Escalation must be one-shot")
+        precondition(progress.current?.canForceEscalate == false)
         await progress.settle(token)
         progress.end(token, doneLabel: "Stopped")
         precondition(progress.current?.label == "Stopped" && progress.current?.justCompleted == true)
         precondition(!progress.escalate(), "A finished action has nothing to force")
-        await clock.advance(to: 2.5)
+        await clock.advance(to: 2.5, expectingSleepers: 1)
         precondition(progress.current == nil)
 
-        // The spinner stays for its minimum time.
-        let short = progress.begin(rowID: "a", label: "Stopping…")
-        await clock.advance(to: 2.65)
+        // The spinner stays for its minimum time, and settle() disables late escalation.
+        var lateForced = 0
+        let short = progress.begin(rowID: "a", label: "Stopping…") { lateForced += 1 }
+        await clock.advance(to: 2.65, expectingSleepers: 2)
         var settled = false
+        let sleepsBeforeSettle = clock.adapter.totalSleeps
         let wait = Task { @MainActor in
             await progress.settle(short)
             settled = true
         }
+        await clock.waitForTotalSleeps(atLeast: sleepsBeforeSettle + 1)
+        precondition(!progress.escalate() && lateForced == 0, "Cannot escalate once settle() begins")
         await clock.advance(to: 2.80)
         precondition(!settled)
         await clock.advance(to: 2.96)
@@ -196,7 +254,7 @@ enum RowActionsChecks {
         _ = progress.begin(rowID: "a", label: "Force stopping…")
         await progress.settle(old)
         progress.end(old, doneLabel: "Stopped")
-        await clock.advance(to: 1)
+        await clock.advance(to: 1, expectingSleepers: 1)
         precondition(progress.current?.label == "Force stopping…" && progress.current?.showSpinner == true)
     }
 }

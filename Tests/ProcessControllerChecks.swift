@@ -26,9 +26,33 @@ private final class FakeProcessAdapter: ProcessAdapter, @unchecked Sendable {
     var onPauseFirstScanInject: Proc? = nil
     private var captureCount = 0
     var sleepDelayNanos: UInt64 = 0
+    private var onSleepEntered: CheckedContinuation<Void, Never>?
+    private var blockSleepContinuation: CheckedContinuation<Void, Never>?
+    var blockOnFirstSleep = false
+    private var blockedOnce = false
 
     init(_ initial: [Proc]) {
         for p in initial { procs[p.pid] = p }
+    }
+
+    func waitUntilSleepEntered() async {
+        await withCheckedContinuation { cont in
+            let alreadyBlocked = lock.withLock { () -> Bool in
+                if blockSleepContinuation != nil { return true }
+                onSleepEntered = cont
+                return false
+            }
+            if alreadyBlocked { cont.resume() }
+        }
+    }
+
+    func releaseBlockedSleep() {
+        let cont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            let c = blockSleepContinuation
+            blockSleepContinuation = nil
+            return c
+        }
+        cont?.resume()
     }
 
     func selfPID() -> Int32 { 99999 }
@@ -120,6 +144,32 @@ private final class FakeProcessAdapter: ProcessAdapter, @unchecked Sendable {
     }
 
     func sleep(milliseconds: Int) async {
+        let shouldBlock = lock.withLock { () -> Bool in
+            guard blockOnFirstSleep, !blockedOnce else { return false }
+            blockedOnce = true
+            return true
+        }
+        if shouldBlock {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    let result = lock.withLock { () -> (cancelled: Bool, waiter: CheckedContinuation<Void, Never>?) in
+                        if Task.isCancelled { return (true, nil) }
+                        blockSleepContinuation = cont
+                        let waiter = onSleepEntered
+                        onSleepEntered = nil
+                        return (false, waiter)
+                    }
+                    if result.cancelled {
+                        cont.resume()
+                    } else {
+                        result.waiter?.resume()
+                    }
+                }
+            } onCancel: {
+                self.releaseBlockedSleep()
+            }
+            return
+        }
         if sleepDelayNanos > 0 {
             try? await Task.sleep(nanoseconds: sleepDelayNanos)
         } else {
@@ -150,6 +200,8 @@ enum ProcessControllerChecks {
         await checkForceKillCrushesRespawnAndFreezesFirst()
         await checkForceKillBootsOutLaunchAgentAndReportsProtectedLoginItem()
         await checkForceQuitCancelsInFlightGracefulQuit()
+        await checkCancelledForceKillDoesNotLeaveFrozen()
+        await checkPIDReuseRejectionAndBusySemantics()
         print("Passed ProcessController graph, companion, launchd bootout, accessory SIGTERM, pause/resume, respawn kill, and force-override checks.")
     }
 
@@ -174,16 +226,20 @@ enum ProcessControllerChecks {
         let sampleList = """
         PID\tStatus\tLabel
         1414\t0\tnet.freemacsoft.AppCleaner-SmartDelete
-        1501\t0\tcom.superlogical.rex.server.abc123
+        1501\t0\t  com.superlogical.rex.server.abc123\u{0020}\u{0020}
         1278\t0\tapplication.io.tailscale.ipn.macsys.123.456
         999\t0\tcom.apple.Finder
+        998\t0\tCOM.APPLE.Spotlight
+        997\t0\t-leading.dash.agent
+        996\t0\tbad\u{0007}control
         -\t0\tcom.example.notrunning
         """
         let parsed = LiveProcessAdapter.parseLaunchctlList(sampleList)
         precondition(parsed[1414] == "net.freemacsoft.AppCleaner-SmartDelete")
         precondition(parsed[1501] == "com.superlogical.rex.server.abc123")
         precondition(parsed[1278] == nil, "application.* launchd wrappers must not be treated as LaunchAgents")
-        precondition(parsed[999] == nil, "com.apple.* jobs must never be targeted")
+        precondition(parsed[999] == nil && parsed[998] == nil, "com.apple.* jobs must never be targeted (case-insensitive)")
+        precondition(parsed[997] == nil && parsed[996] == nil, "Unsafe launchd labels with leading dash or control chars must be rejected")
 
         let nodes = [
             ProcessTreeNode(pid: 700, ppid: 1, pgid: 700, birth: 70, applicationPath: "/Applications/Rex.app"),
@@ -342,9 +398,9 @@ enum ProcessControllerChecks {
         let outcome2 = await controller2.forceKillTree(
             roots: [761], bundlePath: "/Applications/HelperApp.app", includeBundleHelpers: true
         )
-        // After wave 0 kills 761 -> spawns 762, wave 1 kills 762 cleanly unless 762 also respawns;
-        // verify when 762 also respawns as 763, protected respawned label is surfaced.
-        _ = outcome2
+        // Wave 0 kills 761 and spawns 762. Wave 1 kills 762 cleanly with no further respawn.
+        precondition(outcome2 == .completed(stoppedCount: 2, remainingCount: 0, respawnedLaunchdLabels: []),
+                     "Single respawn should finish cleanly on wave 1: \(outcome2)")
 
         let loginRespawn2 = FakeProcessAdapter.Proc(
             pid: 763, ppid: 1, pgid: 763, birth: 83, appPath: "/Applications/HelperApp.app",
@@ -395,7 +451,7 @@ enum ProcessControllerChecks {
             .init(pid: 400, ppid: 1, pgid: 400, birth: 40, appPath: "/Applications/Stuck.app", ignoresSIGTERM: true),
             .init(pid: 401, ppid: 400, pgid: 400, birth: 41, appPath: "/Applications/Stuck.app", ignoresSIGTERM: true)
         ])
-        adapter.sleepDelayNanos = 15_000_000 // 15ms per sleep tick
+        adapter.blockOnFirstSleep = true
         let controller = ProcessController(adapter: adapter)
 
         // Start a graceful Quit that waits on stuck root 400.
@@ -408,9 +464,13 @@ enum ProcessControllerChecks {
                 activeRootPIDs: { [400] }
             )
         }
-        try? await Task.sleep(nanoseconds: 25_000_000)
+        await adapter.waitUntilSleepEntered()
         let busyBeforeForce = await controller.isBusy
         precondition(busyBeforeForce)
+
+        // A second graceful action while busy must return .busy without interrupting the active one.
+        let secondGraceful = await controller.stopProcessTree(root: ProcessTarget(pid: 400, birth: 40))
+        precondition(secondGraceful == .busy, "Second graceful action while busy must return .busy: \(secondGraceful)")
 
         // Force Quit must atomically cancel the graceful Quit and kill the tree without clobbering activeID!
         let forceOutcome = await controller.forceKillTree(
@@ -422,5 +482,71 @@ enum ProcessControllerChecks {
         let busyAfterForce = await controller.isBusy
         precondition(!busyAfterForce, "Controller must be idle after force teardown finishes")
         precondition(adapter.alivePIDs().isEmpty)
+    }
+
+    private static func checkCancelledForceKillDoesNotLeaveFrozen() async {
+        // Superseding a forceKillTree while wave 0 is inside onForceTerminateRoots (after SIGSTOP)
+        // must still finish SIGKILL on the already-frozen targets rather than leaving them suspended.
+        let adapter = FakeProcessAdapter([
+            .init(pid: 600, ppid: 1, pgid: 600, birth: 60),
+            .init(pid: 601, ppid: 600, pgid: 600, birth: 61),
+            .init(pid: 610, ppid: 1, pgid: 610, birth: 70)
+        ])
+        let controller = ProcessController(adapter: adapter)
+        let entered = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+
+        let firstForce = Task {
+            await controller.forceKillTree(
+                roots: [600],
+                bundlePath: nil,
+                includeBundleHelpers: false,
+                onForceTerminateRoots: {
+                    entered.continuation.yield()
+                    entered.continuation.finish()
+                    for await _ in release.stream { break }
+                }
+            )
+        }
+        for await _ in entered.stream { break }
+
+        // Start a superseding Force Quit on an unrelated tree (PID 610), cancelling the first one.
+        let secondForce = Task {
+            await controller.forceKillTree(roots: [610], bundlePath: nil, includeBundleHelpers: false)
+        }
+        await Task.yield()
+        release.continuation.yield()
+        release.continuation.finish()
+
+        let firstOutcome = await firstForce.value
+        let secondOutcome = await secondForce.value
+        precondition(firstOutcome == .cancelled, "Superseded forceKillTree must report .cancelled: \(firstOutcome)")
+        precondition(secondOutcome == .completed(stoppedCount: 1, remainingCount: 0),
+                     "Superseding forceKillTree must still complete: \(secondOutcome)")
+        precondition(adapter.alivePIDs().isEmpty,
+                     "Cancelled forceKillTree must never leave already-SIGSTOPped processes alive/frozen: \(adapter.alivePIDs())")
+    }
+
+    private static func checkPIDReuseRejectionAndBusySemantics() async {
+        // PID 500 was reused with birth 999 and spawned child 501. Stale birth 50 must not expand or signal.
+        let adapter = FakeProcessAdapter([
+            .init(pid: 500, ppid: 1, pgid: 500, birth: 999),
+            .init(pid: 501, ppid: 500, pgid: 500, birth: 1000)
+        ])
+        let controller = ProcessController(adapter: adapter)
+        let staleRoot = ProcessTarget(pid: 500, birth: 50)
+
+        let paused = await controller.pauseTree(root: staleRoot)
+        precondition(paused == .alreadyExited, "Stale birth pauseTree must return .alreadyExited: \(paused)")
+        let resumed = await controller.resumeTree(root: staleRoot)
+        precondition(resumed == .alreadyExited, "Stale birth resumeTree must return .alreadyExited: \(resumed)")
+        let stopped = await controller.stopProcessTree(root: staleRoot)
+        precondition(stopped == .completed(stoppedCount: 0, remainingCount: 0), "Stale birth stopProcessTree must return zero-work completion: \(stopped)")
+        let forceKilled = await controller.forceKillTree(
+            roots: [500], explicitTargets: [staleRoot], bundlePath: nil, includeBundleHelpers: false
+        )
+        precondition(forceKilled == .completed(stoppedCount: 0, remainingCount: 0), "Stale birth forceKillTree must return zero-work completion: \(forceKilled)")
+        precondition(adapter.signals.isEmpty && adapter.alivePIDs() == [500, 501],
+                     "Reused PID and its children must never receive signals on birth mismatch")
     }
 }

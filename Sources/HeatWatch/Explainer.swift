@@ -104,7 +104,7 @@ enum Explain {
             LiveMetric(label: "Thermal", value: snapshot.thermalState.rawValue, tone: thermalTone(snapshot.thermalState)),
             LiveMetric(label: "Memory", value: snapshot.memoryPressure.rawValue, tone: LegendTone.memoryAlert(snapshot.memoryPressure))
         ]
-        if let watts = snapshot.systemPowerWatts {
+        if let watts = snapshot.systemPowerWatts, watts.isFinite {
             metrics.append(LiveMetric(label: "Power", value: String(format: "%.1f W", watts), tone: nil))
         }
         let current = snapshot.thermalState
@@ -145,7 +145,7 @@ enum Explain {
     }
 
     static func cpu(_ snapshot: Snapshot, unit: TemperatureUnit) -> Explanation {
-        let cpuSensors = snapshot.sensors.filter { $0.group == "CPU" }
+        let cpuSensors = snapshot.sensors.filter { $0.group == "CPU" && ThermalAssessment.validTemperature($0.value) != nil }
         var note = snapshot.chip
         if snapshot.cpuCores > 0 {
             if snapshot.performanceCores > 0 || snapshot.efficiencyCores > 0 {
@@ -156,12 +156,14 @@ enum Explain {
         }
         return Explanation(title: "CPU temperature", body: "Average of the CPU core sensors.",
                            metrics: [LiveMetric(label: "Sampled", value: sampleTime(snapshot.date), tone: nil)],
-                           note: note, scale: .cpu, value: snapshot.cpuTemperature,
+                           note: note, scale: .cpu, value: ThermalAssessment.validTemperature(snapshot.cpuTemperature),
                            sensors: cpuSensors, temperatureUnit: unit)
     }
 
     static func peak(_ snapshot: Snapshot, unit: TemperatureUnit) -> Explanation {
-        let hottest = snapshot.sensors.filter { $0.group == "CPU" }.max { $0.value < $1.value }
+        let hottest = snapshot.sensors
+            .filter { $0.group == "CPU" && ThermalAssessment.validTemperature($0.value) != nil }
+            .max { $0.value < $1.value }
         var metrics: [LiveMetric] = []
         if let hottest {
             let tone: LegendTone = {
@@ -186,7 +188,8 @@ enum Explain {
     }
 
     static func trend(minutes: Int, slope: Double?, unit: TemperatureUnit) -> Explanation {
-        let metrics = slope.map { [LiveMetric(label: "Change per minute", value: unit.formatSlope($0), tone: nil)] } ?? []
+        let metrics = slope.flatMap { $0.isFinite ? $0 : nil }
+            .map { [LiveMetric(label: "Change per minute", value: unit.formatSlope($0), tone: nil)] } ?? []
         return Explanation(title: "Last \(minutes) minutes",
                            body: "Hover the chart to see past readings.",
                            metrics: metrics,
@@ -198,49 +201,56 @@ enum Explain {
     }
 
     static func gpu(_ snapshot: Snapshot, unit: TemperatureUnit) -> Explanation {
-        let gpuSensors = snapshot.sensors.filter { $0.group == "GPU" }
+        let gpuSensors = snapshot.sensors.filter { $0.group == "GPU" && ThermalAssessment.validTemperature($0.value) != nil }
         var notes: [String] = []
-        if let usage = snapshot.gpuUsage {
-            notes.append("GPU load \(Int(usage.rounded()))%")
+        if let usage = snapshot.gpuUsage, usage.isFinite {
+            let pct = Int(max(0, min(100, usage)).rounded())
+            notes.append("GPU load \(pct)%")
         }
         let topGPU = snapshot.contributors
-            .filter { $0.gpuPercent >= 1.0 }
+            .filter { $0.gpuPercent.isFinite && $0.gpuPercent >= 1.0 }
             .sorted { $0.gpuPercent > $1.gpuPercent }
             .prefix(3)
         if !topGPU.isEmpty {
-            let list = topGPU.map { "\($0.name) (\(Int($0.gpuPercent.rounded()))%)" }.joined(separator: ", ")
+            let list = topGPU.map {
+                let pct = Int(max(0, min(9999, $0.gpuPercent)).rounded())
+                return "\($0.name) (\(pct)%)"
+            }.joined(separator: ", ")
             notes.append("Likely contributors: \(list)")
         }
         return Explanation(title: "GPU temperature", body: "Average of the GPU sensors.",
                            note: notes.isEmpty ? nil : notes.joined(separator: " · "),
-                           scale: .gpu, value: snapshot.gpuTemperature,
+                           scale: .gpu, value: ThermalAssessment.validTemperature(snapshot.gpuTemperature),
                            sensors: gpuSensors, temperatureUnit: unit)
     }
 
     static func battery(_ snapshot: Snapshot, unit: TemperatureUnit) -> Explanation {
         var notes: [String] = []
         if snapshot.charging == true { notes.append("Charging") }
-        if let watts = snapshot.systemPowerWatts {
+        if let watts = snapshot.systemPowerWatts, watts.isFinite {
             notes.append(String(format: "System power %.1f W", watts))
         }
         return Explanation(title: "Battery", body: "Battery cell temperature.",
                            note: notes.isEmpty ? nil : notes.joined(separator: " · "),
-                           scale: .battery, value: snapshot.batteryTemperature,
+                           scale: .battery, value: ThermalAssessment.validTemperature(snapshot.batteryTemperature),
                            temperatureUnit: unit)
     }
 
     static func fan(value: Double?, minimum: Double?, maximum: Double?, count: Int?) -> Explanation {
-        if count == 0 && value == nil {
+        let safeValue = value.flatMap { $0.isFinite ? max(0, $0) : nil }
+        if count == 0 && safeValue == nil {
             return Explanation(title: "Fanless", body: "This Mac cools without a fan.")
         }
-        let boundsNote = minimum.flatMap { minimum in
-            maximum.map { "Range \(Int(minimum.rounded()))–\(Int($0.rounded())) rpm" }
-        }
+        let boundsNote: String? = {
+            guard let minimum, let maximum, minimum.isFinite, maximum.isFinite,
+                  minimum >= 0, maximum >= minimum, maximum <= 100_000 else { return nil }
+            return "Range \(Int(minimum.rounded()))–\(Int(maximum.rounded())) rpm"
+        }()
         return Explanation(title: "Fan",
                            body: "macOS controls the fan.",
-                           note: value == 0 ? "0 rpm. macOS stops the fan in light use." : boundsNote,
+                           note: safeValue == 0 ? "0 rpm. macOS stops the fan in light use." : boundsNote,
                            scale: .fan(minimum: minimum, maximum: maximum),
-                           value: value)
+                           value: safeValue)
     }
 
     static func contributors(_ snapshot: Snapshot, normalized: Bool) -> Explanation {
@@ -252,14 +262,16 @@ enum Explain {
         } else {
             coreNote = "One core busy"
         }
+        let midLabel = normalized ? "20–60% of one core" : "20–60% CPU"
+        let highLabel = normalized ? "60%+ of one core" : "60% CPU or more"
         return Explanation(title: "Likely contributors",
                            body: "Top CPU users. Likely heat sources, not proven causes.",
                            legend: [(.text("Apps"), "Apps with their helpers"),
                                     (.text("Trees"), "Tools under their launcher"),
                                     (.text("Procs"), "Single processes"),
                                     (.text("Agents"), "AI tools and local models"),
-                                    (.swatch(.amber), "20–60% CPU"),
-                                    (.swatch(.coral), "60% CPU or more"),
+                                    (.swatch(.amber), midLabel),
+                                    (.swatch(.coral), highLabel),
                                     (.swatch(.neutral), "macOS system"),
                                     (.text("100%"), coreNote)],
                            note: snapshot.explanation)
@@ -331,6 +343,11 @@ final class PopoverCoordinator: ObservableObject {
         } else {
             open(id, fromKeyboard: fromKeyboard)
         }
+    }
+
+    func dismissIfActive(_ id: PopoverID) {
+        guard active == id else { return }
+        closeCurrent()
     }
 
     func dismissAll() {
@@ -431,7 +448,8 @@ enum ExplainerHoverStyle {
 }
 
 private struct CoordinatedExplainer: ViewModifier {
-    let explanation: Explanation
+    let title: String
+    let buildExplanation: () -> Explanation
     let id: PopoverID
     let edge: Edge
     let hoverStyle: ExplainerHoverStyle
@@ -480,10 +498,14 @@ private struct CoordinatedExplainer: ViewModifier {
                 hover.hovering = hovering
             }
         }
-        .accessibilityHint("Show \(explanation.title) details")
+        .onDisappear {
+            hover.hovering = false
+            popovers.dismissIfActive(id)
+        }
+        .accessibilityHint(isOpen ? "Hide \(title) details" : "Show \(title) details")
         .popover(isPresented: popovers.binding(for: id), arrowEdge: edge) {
             ExplanationCard(
-                explanation: explanation,
+                explanation: buildExplanation(),
                 edge: edge,
                 skipAnimation: popovers.shouldSkipRevealAnimation
             )
@@ -552,6 +574,7 @@ private struct ExplanationContent: View {
                 if !explanation.body.isEmpty {
                     wrapping(Text(explanation.body))
                         .font(TypeRamp.popoverBody)
+                        .monospacedDigit()
                         .foregroundStyle(Theme.mutedText(scheme))
                         .lineSpacing(2.5)
                 }
@@ -594,7 +617,7 @@ private struct ExplanationContent: View {
 
     private var detailsToggle: some View {
         Button {
-            withAnimation(reduceMotion ? Motion.reducedFade : Motion.enter) {
+            withAnimation(reduceMotion ? nil : Motion.enter) {
                 disclosure.expanded.toggle()
             }
         } label: {
@@ -602,6 +625,7 @@ private struct ExplanationContent: View {
                 Image(systemName: "chevron.right")
                     .font(IconSize.disclosure)
                     .rotationEffect(.degrees(disclosure.expanded ? 90 : 0))
+                    .accessibilityHidden(true)
                 Text(disclosure.expanded ? "Hide details" : "Details")
                     .font(TypeRamp.caption.weight(.medium))
             }
@@ -658,14 +682,21 @@ private struct ExplanationContent: View {
     private var legendWell: some View {
         let keyWidth = legendKeyWidth
         return VStack(alignment: .leading, spacing: 6) {
-            ForEach(explanation.legend.indices, id: \.self) { index in
-                let (key, meaning) = explanation.legend[index]
+            ForEach(Array(explanation.legend.enumerated()), id: \.offset) { _, entry in
+                let (key, meaning) = entry
+                let isTextKey: Bool = {
+                    if case .text = key { return true }
+                    return false
+                }()
                 HStack(spacing: 9) {
-                    keyView(key).frame(width: keyWidth, alignment: .center)
+                    keyView(key)
+                        .frame(width: keyWidth, alignment: .center)
+                        .accessibilityHidden(!isTextKey)
                     wrapping(Text(meaning))
                         .font(TypeRamp.caption)
                         .foregroundStyle(.primary)
                 }
+                .accessibilityElement(children: .combine)
             }
         }
         .padding(10)
@@ -722,6 +753,7 @@ private struct MetricsStrip: View {
                         .fill(Theme.divider(scheme))
                         .frame(width: Theme.hairline(displayScale))
                         .padding(.vertical, 2)
+                        .accessibilityHidden(true)
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(metric.label)
@@ -737,6 +769,7 @@ private struct MetricsStrip: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, index == 0 ? 0 : 10)
                 .padding(.trailing, index == metrics.count - 1 ? 0 : 10)
+                .accessibilityElement(children: .combine)
             }
         }
         .padding(.horizontal, 12)
@@ -758,6 +791,7 @@ private struct StateGuide: View {
                         .fill(row.isCurrent ? row.tone.color(scheme) : Theme.track(scheme))
                         .frame(width: 2.5)
                         .padding(.vertical, 2)
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(row.name)
                             .font(TypeRamp.popoverBody.weight(.medium))
@@ -781,6 +815,8 @@ private struct StateGuide: View {
                 .padding(.vertical, 7)
                 .background(row.isCurrent ? Theme.popoverHighlight(scheme) : Color.clear,
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(row.isCurrent ? .isSelected : [])
             }
         }
     }
@@ -794,30 +830,35 @@ private struct SensorBreakdown: View {
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
-        let sorted = sensors.sorted { lhs, rhs in
-            let comparison = shortName(lhs).localizedStandardCompare(shortName(rhs))
-            if comparison != .orderedSame {
-                return comparison == .orderedAscending
+        let entries = sensors
+            .filter { ThermalAssessment.validTemperature($0.value) != nil }
+            .map { (sensor: $0, short: shortName($0)) }
+            .sorted { lhs, rhs in
+                let comparison = lhs.short.localizedStandardCompare(rhs.short)
+                if comparison != .orderedSame {
+                    return comparison == .orderedAscending
+                }
+                return lhs.sensor.key < rhs.sensor.key
             }
-            return lhs.key < rhs.key
-        }
-        let hottestKey = sensors.max { $0.value < $1.value }?.key
+        let hottestKey = entries.max { $0.sensor.value < $1.sensor.value }?.sensor.key
         let columns = [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)]
         VStack(alignment: .leading, spacing: 8) {
-            Text("Sensors (\(sorted.count))")
+            Text("Sensors (\(entries.count))")
                 .font(TypeRamp.caption.weight(.medium))
                 .foregroundStyle(Theme.mutedText(scheme))
+                .accessibilityAddTraits(.isHeader)
             LazyVGrid(columns: columns, alignment: .leading, spacing: 6) {
-                ForEach(sorted) { sensor in
+                ForEach(entries, id: \.sensor.id) { entry in
+                    let sensor = entry.sensor
                     let tone = scale.band(for: sensor.value).tone
-                    let isHottest = sorted.count > 1 && sensor.key == hottestKey
+                    let isHottest = entries.count > 1 && sensor.key == hottestKey
                     let valueColor: Color = {
                         if tone == .high { return Theme.coral(scheme) }
                         if isHottest && tone == .mid { return Theme.amber(scheme) }
                         return Color.primary
                     }()
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text(shortName(sensor))
+                        Text(entry.short)
                             .font(isHottest ? TypeRamp.caption.weight(.medium) : TypeRamp.caption)
                             .foregroundStyle(isHottest ? Color.primary : Theme.mutedText(scheme))
                             .lineLimit(1)
@@ -828,6 +869,7 @@ private struct SensorBreakdown: View {
                             .foregroundStyle(valueColor)
                             .fixedSize()
                     }
+                    .accessibilityElement(children: .combine)
                 }
             }
         }
@@ -850,7 +892,8 @@ private struct ScaleGuide: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let current = value.map(scale.band(for:))
+        let validValue = value.flatMap { $0.isFinite ? $0 : nil }
+        let current = validValue.map(scale.band(for:))
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(scale.bands) { band in
@@ -860,6 +903,7 @@ private struct ScaleGuide: View {
                             .fill(band.swatch(scheme))
                             .frame(width: 10, height: 10)
                             .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
+                            .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Text(band.name)
@@ -876,8 +920,8 @@ private struct ScaleGuide: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 8)
-                        if isCurrent, let value {
-                            Text("Now \(scale.formatValue(value, temperatureUnit: unit))")
+                        if isCurrent, let validValue {
+                            Text("Now \(scale.formatValue(validValue, temperatureUnit: unit))")
                                 .font(TypeRamp.readoutSmall.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .fixedSize()
@@ -886,6 +930,8 @@ private struct ScaleGuide: View {
                     .padding(.horizontal, 8).padding(.vertical, 5)
                     .background(isCurrent ? Theme.popoverHighlight(scheme) : Color.clear,
                                 in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(isCurrent ? .isSelected : [])
                 }
             }
         }
@@ -893,13 +939,15 @@ private struct ScaleGuide: View {
 }
 
 extension View {
-    func explainer(_ explanation: Explanation,
+    func explainer(_ title: String,
                    id: PopoverID,
                    edge: Edge = .bottom,
                    hover: ExplainerHoverStyle = .none,
-                   pressedScale: CGFloat = 0.985) -> some View {
+                   pressedScale: CGFloat = 0.985,
+                   content: @escaping () -> Explanation) -> some View {
         modifier(CoordinatedExplainer(
-            explanation: explanation,
+            title: title,
+            buildExplanation: content,
             id: id,
             edge: edge,
             hoverStyle: hover,

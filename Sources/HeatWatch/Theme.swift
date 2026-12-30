@@ -4,13 +4,17 @@ import HeatWatchCore
 extension Color {
     /// Converts perceptual OKLCH `(L 0...1, C >= 0, H degrees)` into sRGB.
     static func oklch(_ l: Double, _ c: Double, _ h: Double, opacity: Double = 1) -> Color {
-        let radians = h * .pi / 180.0
-        let a = c * cos(radians)
-        let b = c * sin(radians)
+        let safeL = l.isFinite ? max(0.0, min(1.0, l)) : 0.5
+        let safeC = c.isFinite ? max(0.0, c) : 0.0
+        let safeH = h.isFinite ? h : 0.0
+        let safeOpacity = opacity.isFinite ? max(0.0, min(1.0, opacity)) : 1.0
+        let radians = safeH * .pi / 180.0
+        let a = safeC * cos(radians)
+        let b = safeC * sin(radians)
 
-        let l_ = l + 0.3963377774 * a + 0.2158037573 * b
-        let m_ = l - 0.1055613458 * a - 0.0638541728 * b
-        let s_ = l - 0.0894841775 * a - 1.2914855480 * b
+        let l_ = safeL + 0.3963377774 * a + 0.2158037573 * b
+        let m_ = safeL - 0.1055613458 * a - 0.0638541728 * b
+        let s_ = safeL - 0.0894841775 * a - 1.2914855480 * b
 
         let l3 = l_ * l_ * l_
         let m3 = m_ * m_ * m_
@@ -21,10 +25,11 @@ extension Color {
         let bLin = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
 
         func gamma(_ x: Double) -> Double {
+            guard x.isFinite else { return 0 }
             let v = max(0.0, min(1.0, x))
             return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055
         }
-        return Color(.sRGB, red: gamma(rLin), green: gamma(gLin), blue: gamma(bLin), opacity: opacity)
+        return Color(.sRGB, red: gamma(rLin), green: gamma(gLin), blue: gamma(bLin), opacity: safeOpacity)
     }
 }
 
@@ -148,7 +153,8 @@ private struct SchemePair {
 /// Near-black and white surfaces with clear steps between them. Only signals carry strong color.
 enum Theme {
     static func hairline(_ displayScale: CGFloat) -> CGFloat {
-        1.0 / max(1.0, displayScale)
+        guard displayScale.isFinite, displayScale > 0 else { return 1.0 }
+        return 1.0 / max(1.0, displayScale)
     }
 
     private static let canvasPair = SchemePair(neutral: 0.155, 0.948)
@@ -163,10 +169,12 @@ enum Theme {
     private static let softHoverPair = SchemePair(neutral: 0.200, 0.918)
     private static let pressFillPair = SchemePair(neutral: 0.345, 0.865)
     private static let trackPair = SchemePair(neutral: 0.320, 0.845)
+    private static let trackStrongPair = SchemePair(neutral: 0.420, 0.740)
     private static let trackOnHoverPair = SchemePair(neutral: 0.375, 0.795)
     private static let neutralBarPair = SchemePair(neutral: 0.700, 0.540, chroma: 0.006)
     private static let lowBarPair = SchemePair(neutral: 0.660, 0.360, chroma: 0.006)
     private static let mutedTextPair = SchemePair(neutral: 0.775, 0.390, chroma: 0.007)
+    private static let mutedTextStrongPair = SchemePair(neutral: 0.880, 0.280, chroma: 0.007)
     private static let disabledTextPair = SchemePair(neutral: 0.560, 0.640)
     private static let skeletonFillPair = SchemePair(neutral: 0.285, 0.895)
 
@@ -174,8 +182,11 @@ enum Theme {
     private static let raisedHoverRing = SchemePair(hairline: 0.17, 0.18)
     private static let thumbRing = SchemePair(hairline: 0.12, 0.12)
     private static let panelRingPair = SchemePair(hairline: 0.15, 0.14)
+    private static let panelRingStrongPair = SchemePair(hairline: 0.32, 0.30)
     private static let dividerPair = SchemePair(hairline: 0.10, 0.10)
+    private static let dividerStrongPair = SchemePair(hairline: 0.24, 0.24)
     private static let cardBorderPair = SchemePair(hairline: 0.10, 0.10)
+    private static let cardBorderStrongPair = SchemePair(hairline: 0.26, 0.24)
     private static let scrollThumbPair = SchemePair(hairline: 0.32, 0.32)
     private static let scrollThumbStrong = SchemePair(hairline: 0.8, 0.8)
 
@@ -214,21 +225,31 @@ enum Theme {
         SurfaceElevation(ring: thumbRing(scheme), ringWidth: hairline(displayScale))
     }
 
-    static func panelRing(_ scheme: ColorScheme) -> Color { panelRingPair(scheme) }
+    static func panelRing(_ scheme: ColorScheme, contrast: ColorSchemeContrast = .standard) -> Color {
+        contrast == .increased ? panelRingStrongPair(scheme) : panelRingPair(scheme)
+    }
 
     static func scrollThumb(_ scheme: ColorScheme, contrast: ColorSchemeContrast) -> Color {
         contrast == .increased ? scrollThumbStrong(scheme) : scrollThumbPair(scheme)
     }
 
-    static func divider(_ scheme: ColorScheme) -> Color { dividerPair(scheme) }
-    static func cardBorder(_ scheme: ColorScheme) -> Color { cardBorderPair(scheme) }
+    static func divider(_ scheme: ColorScheme, contrast: ColorSchemeContrast = .standard) -> Color {
+        contrast == .increased ? dividerStrongPair(scheme) : dividerPair(scheme)
+    }
+    static func cardBorder(_ scheme: ColorScheme, contrast: ColorSchemeContrast = .standard) -> Color {
+        contrast == .increased ? cardBorderStrongPair(scheme) : cardBorderPair(scheme)
+    }
     static func warningBorder(_ scheme: ColorScheme) -> Color { warningBorderPair(scheme) }
     static func successBorder(_ scheme: ColorScheme) -> Color { successBorderPair(scheme) }
-    static func track(_ scheme: ColorScheme) -> Color { trackPair(scheme) }
+    static func track(_ scheme: ColorScheme, contrast: ColorSchemeContrast = .standard) -> Color {
+        contrast == .increased ? trackStrongPair(scheme) : trackPair(scheme)
+    }
     static func trackOnHover(_ scheme: ColorScheme) -> Color { trackOnHoverPair(scheme) }
     static func neutralBar(_ scheme: ColorScheme) -> Color { neutralBarPair(scheme) }
     static func lowBar(_ scheme: ColorScheme) -> Color { lowBarPair(scheme) }
-    static func mutedText(_ scheme: ColorScheme) -> Color { mutedTextPair(scheme) }
+    static func mutedText(_ scheme: ColorScheme, contrast: ColorSchemeContrast = .standard) -> Color {
+        contrast == .increased ? mutedTextStrongPair(scheme) : mutedTextPair(scheme)
+    }
     static func disabledText(_ scheme: ColorScheme) -> Color { disabledTextPair(scheme) }
     static func skeletonFill(_ scheme: ColorScheme) -> Color { skeletonFillPair(scheme) }
 
@@ -253,19 +274,35 @@ enum Theme {
 
     /// Reduce the tint on dark backgrounds so the label carries the alert color.
     static func wash(_ hue: SignalHue, _ scheme: ColorScheme, lit: Bool = false) -> Color {
-        (lit ? litWashes : washes)[hue]?(scheme) ?? .clear
-    }
-
-    private static let washes = washPairs(dark: (0.255, 0.75), light: (0.935, 0.90))
-    private static let litWashes = washPairs(dark: (0.300, 0.90), light: (0.895, 1.15))
-
-    private static func washPairs(dark: (l: Double, scale: Double), light: (l: Double, scale: Double)) -> [SignalHue: SchemePair] {
-        let chroma: [SignalHue: Double] = [.emerald: 0.048, .sky: 0.040, .amber: 0.044, .coral: 0.044, .crimson: 0.048]
-        return chroma.reduce(into: [:]) { pairs, entry in
-            pairs[entry.key] = SchemePair(entry.key, dark: (dark.l, entry.value * dark.scale),
-                                          light: (light.l, entry.value * light.scale))
+        if lit {
+            switch hue {
+            case .emerald: return emeraldLitWash(scheme)
+            case .sky: return skyLitWash(scheme)
+            case .amber: return amberLitWash(scheme)
+            case .coral: return coralLitWash(scheme)
+            case .crimson: return crimsonLitWash(scheme)
+            }
+        }
+        switch hue {
+        case .emerald: return emeraldWash(scheme)
+        case .sky: return skyWash(scheme)
+        case .amber: return amberWash(scheme)
+        case .coral: return coralWash(scheme)
+        case .crimson: return crimsonWash(scheme)
         }
     }
+
+    private static let emeraldWash = SchemePair(.emerald, dark: (0.255, 0.048 * 0.75), light: (0.935, 0.048 * 0.90))
+    private static let skyWash = SchemePair(.sky, dark: (0.255, 0.040 * 0.75), light: (0.935, 0.040 * 0.90))
+    private static let amberWash = SchemePair(.amber, dark: (0.255, 0.044 * 0.75), light: (0.935, 0.044 * 0.90))
+    private static let coralWash = SchemePair(.coral, dark: (0.255, 0.044 * 0.75), light: (0.935, 0.044 * 0.90))
+    private static let crimsonWash = SchemePair(.crimson, dark: (0.255, 0.048 * 0.75), light: (0.935, 0.048 * 0.90))
+
+    private static let emeraldLitWash = SchemePair(.emerald, dark: (0.300, 0.048 * 0.90), light: (0.895, 0.048 * 1.15))
+    private static let skyLitWash = SchemePair(.sky, dark: (0.300, 0.040 * 0.90), light: (0.895, 0.040 * 1.15))
+    private static let amberLitWash = SchemePair(.amber, dark: (0.300, 0.044 * 0.90), light: (0.895, 0.044 * 1.15))
+    private static let coralLitWash = SchemePair(.coral, dark: (0.300, 0.044 * 0.90), light: (0.895, 0.044 * 1.15))
+    private static let crimsonLitWash = SchemePair(.crimson, dark: (0.300, 0.048 * 0.90), light: (0.895, 0.048 * 1.15))
 
     static func thermalHue(_ state: ThermalPressure) -> SignalHue? {
         switch state {
@@ -329,7 +366,7 @@ struct PressButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
-        let clampedScale = max(0.95, pressedScale)
+        let clampedScale = pressedScale.isFinite ? min(1.0, max(0.95, pressedScale)) : 0.97
         configuration.label
             .scaleEffect(configuration.isPressed && !reduceMotion ? clampedScale : 1.0)
             .brightness(configuration.isPressed ? -0.02 : 0)

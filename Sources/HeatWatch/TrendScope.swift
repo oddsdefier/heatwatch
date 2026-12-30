@@ -178,20 +178,19 @@ final class ChartScrubState: ObservableObject {
     func reset() {
         isPointerInside = false
         lastHoverPoint = nil
-        lastEndedAt = -.infinity
         unpin()
+        lastEndedAt = -.infinity
     }
 
     /// Keeps the scrubbed or pinned reading stable when live 5s samples arrive.
     func reconcile(with visibleHistory: [HistoryPoint]) {
         guard let current = point else { return }
-        if let exact = visibleHistory.first(where: { $0.date == current.date }) {
-            setPoint(exact)
-        } else if let nearest = Self.nearestPoint(to: current.date, in: visibleHistory) {
-            setPoint(nearest)
-        } else {
+        guard visibleHistory.count >= 2,
+              let nearest = Self.nearestPoint(to: current.date, in: visibleHistory) else {
             reset()
+            return
         }
+        setPoint(nearest)
     }
 
     private func cancelIntent() {
@@ -254,16 +253,27 @@ struct InteractiveTrendScope<LiveControls: View>: View {
         let unit = preferences.temperatureUnit
         let windowEnd = history.last?.date ?? snapshot.date
         let windowStart = windowEnd.addingTimeInterval(-Double(windowMinutes * 60))
-        let visibleHistory = history.filter { $0.date >= windowStart }
-        let values = visibleHistory.flatMap { [$0.cpu, $0.gpu] }.compactMap { $0 }.map(unit.convert)
-        let low = values.min().map { (($0 - 4) / 5).rounded(.down) * 5 } ?? unit.convert(30)
-        let high = values.max().map { (($0 + 4) / 5).rounded(.up) * 5 } ?? unit.convert(80)
-        let cpuColor = (snapshot.cpuTemperature ?? 0) >= HeatStatus.hotThreshold
+        let summary = Self.windowSummary(history: history, start: windowStart, end: windowEnd, unit: unit)
+        let visibleHistory = summary.visible
+        let low = summary.minConverted.map { (($0 - 4) / 5).rounded(.down) * 5 } ?? unit.convert(30)
+        let high = summary.maxConverted.map { (($0 + 4) / 5).rounded(.up) * 5 } ?? unit.convert(80)
+        let cpuColor = (ThermalAssessment.validTemperature(snapshot.cpuTemperature) ?? 0) >= HeatStatus.hotThreshold
             ? Theme.coralFill(scheme)
             : Theme.amberFill(scheme)
         let gpuColor = Theme.sky(scheme)
-        let latestCPU = visibleHistory.last(where: { $0.cpu != nil })
+        let latestCPU = summary.latestCPU
         let canScrub = visibleHistory.count >= 2
+        let chartSummaryValue: String = {
+            guard canScrub else { return "Collecting trend" }
+            var parts: [String] = []
+            if let cpu = ThermalAssessment.validTemperature(latestCPU?.cpu) {
+                parts.append("Latest CPU \(unit.format(cpu, decimals: 1, includeUnit: true))")
+            }
+            if let gpu = visibleHistory.last(where: { ThermalAssessment.validTemperature($0.gpu) != nil })?.gpu {
+                parts.append("GPU \(unit.format(gpu, decimals: 1, includeUnit: true))")
+            }
+            return parts.isEmpty ? "No temperature readings" : parts.joined(separator: ", ")
+        }()
 
         VStack(alignment: .leading, spacing: 10) {
             TrendScopeHeader(
@@ -308,6 +318,7 @@ struct InteractiveTrendScope<LiveControls: View>: View {
                 }
             }
             .accessibilityLabel("CPU and GPU temperatures over the last \(windowMinutes) minutes")
+            .accessibilityValue(chartSummaryValue)
             .onChange(of: panelVisible) { _, visible in
                 if !visible { scrub.reset() }
             }
@@ -320,6 +331,43 @@ struct InteractiveTrendScope<LiveControls: View>: View {
                 }
             }
         }
+    }
+
+    private static func windowSummary(
+        history: [HistoryPoint],
+        start: Date,
+        end: Date,
+        unit: TemperatureUnit
+    ) -> (visible: [HistoryPoint], minConverted: Double?, maxConverted: Double?, latestCPU: HistoryPoint?) {
+        var visible: [HistoryPoint] = []
+        visible.reserveCapacity(min(history.count, 720))
+        var minVal = Double.infinity
+        var maxVal = -Double.infinity
+        var latestCPU: HistoryPoint?
+        for point in history where point.date >= start && point.date <= end {
+            visible.append(point)
+            if let cpu = ThermalAssessment.validTemperature(point.cpu) {
+                let converted = unit.convert(cpu)
+                if converted.isFinite {
+                    if converted < minVal { minVal = converted }
+                    if converted > maxVal { maxVal = converted }
+                }
+                latestCPU = point
+            }
+            if let gpu = ThermalAssessment.validTemperature(point.gpu) {
+                let converted = unit.convert(gpu)
+                if converted.isFinite {
+                    if converted < minVal { minVal = converted }
+                    if converted > maxVal { maxVal = converted }
+                }
+            }
+        }
+        return (
+            visible: visible,
+            minConverted: minVal.isFinite ? minVal : nil,
+            maxConverted: maxVal.isFinite ? maxVal : nil,
+            latestCPU: latestCPU
+        )
     }
 }
 
@@ -353,11 +401,13 @@ private struct TrendScopeHeader<LiveControls: View>: View {
             }
             .opacity(presentation.showingScrub ? 0 : 1)
             .allowsHitTesting(!presentation.showingScrub)
+            .accessibilityHidden(presentation.showingScrub)
 
             if let point = scrub.point ?? presentation.displayedPoint {
                 scrubHeader(point, isPinned: scrub.isPinned)
                     .opacity(presentation.showingScrub ? 1 : 0)
                     .allowsHitTesting(presentation.showingScrub && scrub.isPinned)
+                    .accessibilityHidden(!presentation.showingScrub)
             }
         }
         .frame(height: 22)
@@ -421,7 +471,9 @@ private struct TrendScopeHeader<LiveControls: View>: View {
     private func scrubHeader(_ point: HistoryPoint, isPinned: Bool) -> some View {
         let top = point.likelyContributors.first
         let extraCount = max(0, point.likelyContributors.count - 1)
-        let cpuReadingColor = (point.cpu ?? 0) >= HeatStatus.hotThreshold
+        let validCPU = ThermalAssessment.validTemperature(point.cpu)
+        let validGPU = ThermalAssessment.validTemperature(point.gpu)
+        let cpuReadingColor = (validCPU ?? 0) >= HeatStatus.hotThreshold
             ? Theme.coral(scheme)
             : Theme.amber(scheme)
 
@@ -436,8 +488,9 @@ private struct TrendScopeHeader<LiveControls: View>: View {
                 Text("·")
                     .font(TypeRamp.caption)
                     .foregroundStyle(Theme.mutedText(scheme).opacity(0.7))
+                    .accessibilityHidden(true)
 
-                if let cpu = point.cpu {
+                if let cpu = validCPU {
                     Text(unit.format(cpu, decimals: 1))
                         .font(TypeRamp.readoutSmall.weight(.medium))
                         .monospacedDigit()
@@ -451,10 +504,11 @@ private struct TrendScopeHeader<LiveControls: View>: View {
                         .fixedSize()
                 }
 
-                if let gpu = point.gpu {
+                if let gpu = validGPU {
                     Text("/")
                         .font(TypeRamp.readoutSmall)
                         .foregroundStyle(Theme.mutedText(scheme).opacity(0.7))
+                        .accessibilityHidden(true)
                     Text(unit.format(gpu, decimals: 1))
                         .font(TypeRamp.readoutSmall)
                         .monospacedDigit()
@@ -470,11 +524,14 @@ private struct TrendScopeHeader<LiveControls: View>: View {
             Spacer(minLength: 6)
 
             if let top {
-                let shownCPU = Int(ThermalAssessment.normalizedCPU(
+                let rawNormalized = ThermalAssessment.normalizedCPU(
                     top.cpu,
                     cores: cpuCores,
                     normalize: normalizeByChip
-                ).rounded())
+                )
+                let shownCPU = rawNormalized.isFinite
+                    ? Int(max(0, min(99_999, rawNormalized)).rounded())
+                    : 0
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text("Likely")
                         .font(TypeRamp.caption)
@@ -536,6 +593,7 @@ private struct TrendScopeHeader<LiveControls: View>: View {
             }
             .stroke(color, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, dash: dashed ? [2.5, 2] : []))
             .frame(width: 10, height: 2)
+            .accessibilityHidden(true)
             Text(name)
                 .font(TypeRamp.caption)
                 .foregroundStyle(Theme.mutedText(scheme))
@@ -590,14 +648,14 @@ private struct TrendChartCanvas: View, Equatable {
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
             }
             ForEach(visibleHistory) { point in
-                if let gpu = point.gpu {
+                if let gpu = ThermalAssessment.validTemperature(point.gpu) {
                     LineMark(x: .value("Time", point.date), y: .value("Temperature", unit.convert(gpu)),
                              series: .value("Sensor", "GPU"))
                         .foregroundStyle(gpuColor)
                         .lineStyle(StrokeStyle(lineWidth: 1.3, lineCap: .round, dash: [3, 2.5]))
                         .interpolationMethod(.monotone)
                 }
-                if let cpu = point.cpu {
+                if let cpu = ThermalAssessment.validTemperature(point.cpu) {
                     LineMark(x: .value("Time", point.date), y: .value("Temperature", unit.convert(cpu)),
                              series: .value("Sensor", "CPU"))
                         .foregroundStyle(cpuColor)
@@ -627,8 +685,8 @@ private struct TrendChartCanvas: View, Equatable {
             AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { value in
                 AxisGridLine().foregroundStyle(dividerColor)
                 AxisValueLabel {
-                    if let degrees = value.as(Double.self) {
-                        Text("\(Int(degrees))°")
+                    if let degrees = value.as(Double.self), degrees.isFinite {
+                        Text("\(Int(degrees.rounded()))°")
                             .font(TypeRamp.readoutSmall)
                             .frame(width: 28, alignment: .trailing)
                     }
@@ -675,9 +733,12 @@ private struct TrendScrubOverlay: View {
                 Canvas { context, _ in
                     guard plotFrame.width > 0, plotFrame.height > 0 else { return }
 
-                    if let latest = latestCPU, let cpu = latest.cpu,
+                    if let latest = latestCPU, let cpu = latest.cpu, cpu.isFinite,
                        let x = proxy.position(forX: latest.date),
-                       let y = proxy.position(forY: unit.convert(cpu)) {
+                       let y = proxy.position(forY: unit.convert(cpu)),
+                       x.isFinite, y.isFinite,
+                       x >= 0, x <= plotFrame.width,
+                       y >= 0, y <= plotFrame.height {
                         let pt = CGPoint(x: plotFrame.minX + x, y: plotFrame.minY + y)
                         let r: CGFloat = 2.65
                         context.fill(
@@ -687,7 +748,8 @@ private struct TrendScrubOverlay: View {
                     }
 
                     guard let scrubbed = scrub.point,
-                          let rawX = proxy.position(forX: scrubbed.date) else { return }
+                          let rawX = proxy.position(forX: scrubbed.date),
+                          rawX.isFinite else { return }
 
                     let lineX = plotFrame.minX + min(max(rawX, 0), plotFrame.width)
                     let top = CGPoint(x: lineX, y: plotFrame.minY)
@@ -708,8 +770,9 @@ private struct TrendScrubOverlay: View {
                         lineWidth: 1
                     )
 
-                    if let gpu = scrubbed.gpu,
-                       let gy = proxy.position(forY: unit.convert(gpu)) {
+                    if let gpu = scrubbed.gpu, gpu.isFinite,
+                       let gy = proxy.position(forY: unit.convert(gpu)),
+                       gy.isFinite, gy >= 0, gy <= plotFrame.height {
                         let pt = CGPoint(x: lineX, y: plotFrame.minY + gy)
                         let outerR: CGFloat = 3.65
                         let innerR: CGFloat = 2.5
@@ -723,8 +786,9 @@ private struct TrendScrubOverlay: View {
                         )
                     }
 
-                    if let cpu = scrubbed.cpu,
-                       let cy = proxy.position(forY: unit.convert(cpu)) {
+                    if let cpu = scrubbed.cpu, cpu.isFinite,
+                       let cy = proxy.position(forY: unit.convert(cpu)),
+                       cy.isFinite, cy >= 0, cy <= plotFrame.height {
                         let pt = CGPoint(x: lineX, y: plotFrame.minY + cy)
                         let dotColor = cpu >= HeatStatus.hotThreshold ? coralColor : amberColor
                         if scrub.isPinned {
@@ -796,6 +860,10 @@ private struct ChartHoverTracker: NSViewRepresentable {
         nsView.configure(enabled: enabled, plotFrame: plotFrame, onMove: onMove, onExit: onExit, onClick: onClick)
     }
 
+    static func dismantleNSView(_ nsView: TrackingNSView, coordinator: ()) {
+        nsView.teardown(clearCallbacks: true)
+    }
+
     @MainActor
     final class TrackingNSView: NSView {
         private var enabled = false
@@ -804,6 +872,7 @@ private struct ChartHoverTracker: NSViewRepresentable {
         private var onExit: (() -> Void)?
         private var onClick: ((CGPoint) -> Void)?
         private var trackingArea: NSTrackingArea?
+        private var pointerInside = false
 
         private static let horizontalSlop: CGFloat = 6
         private static let verticalSlop: CGFloat = 4
@@ -831,11 +900,41 @@ private struct ChartHoverTracker: NSViewRepresentable {
             onExit: @escaping () -> Void,
             onClick: @escaping (CGPoint) -> Void
         ) {
+            let wasEnabled = self.enabled
             self.enabled = enabled
             self.plotFrame = plotFrame
             self.onMove = onMove
             self.onExit = onExit
             self.onClick = onClick
+            if wasEnabled && !enabled && pointerInside {
+                pointerInside = false
+                let exit = onExit
+                DispatchQueue.main.async { exit() }
+            }
+        }
+
+        func teardown(clearCallbacks: Bool) {
+            if let existing = trackingArea {
+                removeTrackingArea(existing)
+                trackingArea = nil
+            }
+            let exit = pointerInside ? onExit : nil
+            pointerInside = false
+            if clearCallbacks {
+                onMove = nil
+                onExit = nil
+                onClick = nil
+            }
+            if let exit {
+                DispatchQueue.main.async { exit() }
+            }
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil {
+                teardown(clearCallbacks: false)
+            }
+            super.viewWillMove(toWindow: newWindow)
         }
 
         override func updateTrackingAreas() {
@@ -862,7 +961,10 @@ private struct ChartHoverTracker: NSViewRepresentable {
         }
 
         override func mouseExited(with event: NSEvent) {
-            onExit?()
+            if pointerInside {
+                pointerInside = false
+                onExit?()
+            }
         }
 
         override func mouseDown(with event: NSEvent) {
@@ -880,13 +982,18 @@ private struct ChartHoverTracker: NSViewRepresentable {
 
         private func handlePointer(_ event: NSEvent) {
             guard enabled else {
-                onExit?()
+                if pointerInside {
+                    pointerInside = false
+                    onExit?()
+                }
                 return
             }
             let point = convert(event.locationInWindow, from: nil)
             if paddedPlotFrame.contains(point) {
+                pointerInside = true
                 onMove?(point)
-            } else {
+            } else if pointerInside {
+                pointerInside = false
                 onExit?()
             }
         }

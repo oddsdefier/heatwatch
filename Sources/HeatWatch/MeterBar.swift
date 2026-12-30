@@ -31,13 +31,17 @@ struct MeterBar: NSViewRepresentable {
     func updateNSView(_ view: MeterView, context: Context) {
         let environment = context.environment
         func resolved(_ color: Color) -> CGColor { color.resolve(in: environment).cgColor }
+        let safeFraction = fraction.flatMap { $0.isFinite ? max(0, min(1, $0)) : nil }
+        let safeThickness: CGFloat = thickness.isFinite ? max(1, thickness) : 4
+        let safeMinimumFill: CGFloat = minimumFill.isFinite ? max(0, minimumFill) : 0
+        let safeGaps = gaps.filter { $0.isFinite && $0 > 0 && $0 < 1 }
         view.show(MeterView.Content(
-            fraction: fraction.map { max(0, min(1, $0)) },
+            fraction: safeFraction,
             tint: resolved(tint),
             track: resolved(track),
-            thickness: thickness,
-            minimumFill: minimumFill,
-            gaps: gaps,
+            thickness: safeThickness,
+            minimumFill: safeMinimumFill,
+            gaps: safeGaps,
             gapColor: resolved(gapColor),
             markerInk: marker.map { resolved($0.ink) },
             markerCutout: marker.map { resolved($0.cutout) }
@@ -58,11 +62,22 @@ final class MeterView: NSView {
         let markerCutout: CGColor?
     }
 
+    private struct GapLayoutKey: Equatable {
+        let gaps: [Double]
+        let gapColor: CGColor
+        let thickness: CGFloat
+        let width: CGFloat
+    }
+
+    private static let hoverFunction = Motion.hoverTiming.mediaTimingFunction
+    private static let meterFunction = Motion.meterTiming.mediaTimingFunction
+
     private let bar = CALayer()
     private let fill = CALayer()
     private let marker = CALayer()
     private let needle = CALayer()
     private var gapLayers: [CALayer] = []
+    private var lastGapLayout: GapLayoutKey?
     private var content: Content?
     private var placedSize: CGSize = .zero
 
@@ -87,22 +102,43 @@ final class MeterView: NSView {
     /// Rows own hover and click, so the meter never takes the pointer.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncBackingScale()
+    }
+
+    private func syncBackingScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        layer?.contentsScale = scale
+        bar.contentsScale = scale
+        fill.contentsScale = scale
+        marker.contentsScale = scale
+        needle.contentsScale = scale
+        for gap in gapLayers { gap.contentsScale = scale }
+    }
+
     func show(_ next: Content, reduceMotion: Bool) {
         guard next != content else { return }
+        let previous = content
         content = next
-        guard placedSize != .zero else { return needsLayout = true }
-        apply(spatial: reduceMotion ? nil : Motion.meterTiming, tone: Motion.hoverTiming)
+        guard placedSize.width > 0, placedSize.height > 0 else { return needsLayout = true }
+        let shouldAnimate = previous != nil && window?.isVisible == true
+        let availabilityChanged = (previous?.fraction == nil) != (next.fraction == nil)
+        let spatial = (shouldAnimate && !reduceMotion && !availabilityChanged) ? Motion.meterTiming : nil
+        let tone = shouldAnimate ? Motion.hoverTiming : nil
+        apply(spatial: spatial, tone: tone)
     }
 
     override func layout() {
         super.layout()
         guard bounds.size != placedSize else { return }
         placedSize = bounds.size
+        syncBackingScale()
         apply(spatial: nil, tone: nil)
     }
 
     private func apply(spatial: MotionTiming?, tone: MotionTiming?) {
-        guard let content, placedSize.width > 0 else { return }
+        guard let content, placedSize.width > 0, placedSize.height > 0 else { return }
         let width = placedSize.width
         let thickness = content.thickness
         let raw = CGFloat(content.fraction ?? 0) * width
@@ -126,7 +162,9 @@ final class MeterView: NSView {
 
         marker.isHidden = content.markerInk == nil
         if let ink = content.markerInk {
-            let x = min(width - MeterBar.markerWidth / 2, max(MeterBar.markerWidth / 2, max(thickness, raw)))
+            let halfMarker = MeterBar.markerWidth / 2
+            let maxX = max(halfMarker, width - halfMarker)
+            let x = min(maxX, max(halfMarker, max(thickness, raw)))
             marker.position.y = placedSize.height / 2
             set(marker, "position.x", x, spatial)
             set(marker, "opacity", visible, tone)
@@ -136,17 +174,33 @@ final class MeterView: NSView {
     }
 
     private func placeGaps(_ content: Content, width: CGFloat) {
+        let key = GapLayoutKey(gaps: content.gaps, gapColor: content.gapColor, thickness: content.thickness, width: width)
+        guard key != lastGapLayout else { return }
+        lastGapLayout = key
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
         while gapLayers.count < content.gaps.count {
             let gap = CALayer()
+            gap.contentsScale = scale
             bar.addSublayer(gap)
             gapLayers.append(gap)
         }
         while gapLayers.count > content.gaps.count { gapLayers.removeLast().removeFromSuperlayer() }
         for (gap, fraction) in zip(gapLayers, content.gaps) {
+            gap.contentsScale = scale
             gap.backgroundColor = content.gapColor
             gap.frame = CGRect(x: fraction * width - MeterBar.gapWidth / 2, y: 0,
                                width: MeterBar.gapWidth, height: content.thickness)
         }
+    }
+
+    private static func timingFunction(for timing: MotionTiming) -> CAMediaTimingFunction {
+        if timing.duration == Motion.meterTiming.duration && timing.x1 == Motion.meterTiming.x1 {
+            return meterFunction
+        }
+        if timing.duration == Motion.hoverTiming.duration && timing.x1 == Motion.hoverTiming.x1 {
+            return hoverFunction
+        }
+        return timing.mediaTimingFunction
     }
 
     /// Sets a value, and moves to it from what is on screen now when a timing is given.
@@ -160,7 +214,7 @@ final class MeterView: NSView {
         animation.fromValue = shown
         animation.toValue = value
         animation.duration = timing.duration
-        animation.timingFunction = timing.mediaTimingFunction
+        animation.timingFunction = Self.timingFunction(for: timing)
         layer.add(animation, forKey: key)
     }
 }

@@ -10,17 +10,22 @@
 set -eu
 
 find_heatwatch() {
-    if command -v heatwatch >/dev/null 2>&1; then
-        command -v heatwatch
-        return 0
-    fi
-    if [ -x "$HOME/Applications/HeatWatch.app/Contents/MacOS/HeatWatch" ]; then
+    cand=$(command -v heatwatch 2>/dev/null || true)
+    case "$cand" in
+        /*)
+            if [ -f "$cand" ] && [ -x "$cand" ]; then
+                printf '%s\n' "$cand"
+                return 0
+            fi
+            ;;
+    esac
+    if [ -n "${HOME:-}" ] && [ -f "$HOME/Applications/HeatWatch.app/Contents/MacOS/HeatWatch" ] && [ -x "$HOME/Applications/HeatWatch.app/Contents/MacOS/HeatWatch" ]; then
         printf '%s\n' "$HOME/Applications/HeatWatch.app/Contents/MacOS/HeatWatch"
         return 0
     fi
-    repo_bin="$(cd "$(dirname "$0")/../.." && pwd)/.build/HeatWatch.app/Contents/MacOS/HeatWatch"
-    if [ -x "$repo_bin" ]; then
-        printf '%s\n' "$repo_bin"
+    repo_root=$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd || true)
+    if [ -n "$repo_root" ] && [ -f "$repo_root/.build/HeatWatch.app/Contents/MacOS/HeatWatch" ] && [ -x "$repo_root/.build/HeatWatch.app/Contents/MacOS/HeatWatch" ]; then
+        printf '%s\n' "$repo_root/.build/HeatWatch.app/Contents/MacOS/HeatWatch"
         return 0
     fi
     return 1
@@ -50,7 +55,10 @@ case "$code" in
         exit 2
         ;;
     10)
-        workers=$(printf '%s' "$budget_json" | python3 -c 'import json,sys; w=json.load(sys.stdin).get("recommendedWorkers"); print(2 if w is None else max(1, w))' 2>/dev/null || printf '2')
+        workers=$(printf '%s' "$budget_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); w=d.get("recommendedWorkers") if isinstance(d, dict) else None; print(2 if not isinstance(w, int) or isinstance(w, bool) else max(1, w))' 2>/dev/null || printf '2')
+        case "$workers" in
+            ''|*[!0-9]*) workers=2 ;;
+        esac
         printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"HeatWatch thermal budget is reduced. Cap build/test concurrency to %s workers (e.g. -j %s, --maxWorkers %s) or wrap heavy steps with heatwatch run."}}\n' "$workers" "$workers" "$workers"
         exit 0
         ;;

@@ -36,10 +36,12 @@ public struct SharedReadings: Encodable, Sendable {
         self.history = history
     }
 
-    public static var currentProducer: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
-        return "HeatWatch \(version ?? "0.3.0")"
-    }
+    public static let currentProducer: String = {
+        let raw = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let version = (raw?.isEmpty == false ? raw : nil) ?? "0.3.0"
+        return "HeatWatch \(version)"
+    }()
 
     public func jsonData(pretty: Bool = true) throws -> Data {
         let encoder = JSONEncoder()
@@ -117,16 +119,16 @@ public struct CompactReport: Encodable, Sendable {
         self.peakC = Self.round1(snapshot.cpuPeak)
         self.trendCPerMin = Self.round1(snapshot.cpuTrendPerMinute)
         self.gpuC = Self.round1(snapshot.gpuTemperature)
-        self.gpuPct = snapshot.gpuUsage.map { Int($0.rounded()) }
+        self.gpuPct = snapshot.gpuUsage.flatMap(Self.roundedInt)
         self.battC = Self.round1(snapshot.batteryTemperature)
         self.charging = snapshot.charging
-        self.fanRPM = snapshot.fanRPM.map { Int($0.rounded()) }
+        self.fanRPM = snapshot.fanRPM.flatMap(Self.roundedInt)
         self.powerW = Self.round1(snapshot.systemPowerWatts)
         self.cores = snapshot.cpuCores > 0 ? snapshot.cpuCores : nil
         self.budget = ThermalAssessment.budget(for: snapshot)
         let useTrees = !snapshot.treeContributors.isEmpty
         let sourceList = ThermalAssessment.preferredContributors(in: snapshot)
-        self.likelyContributors = sourceList
+        self.likelyContributors = sourceList.lazy
             .filter { item in
                 let isSys = controls.contributorControl(for: item.id, treeMode: useTrees).isSystem
                 return !isSys && (item.averageCPU >= 1.0 || item.cpu >= 1.0 || item.gpuPercent >= 1.0)
@@ -134,13 +136,13 @@ public struct CompactReport: Encodable, Sendable {
             .prefix(max(1, topLimit))
             .map { item in
                 CompactContributor(
-                    name: SamplingCatalog.sanitizeName(item.name),
-                    avgPct: Int(item.averageCPU.rounded()),
-                    nowPct: Int(item.cpu.rounded()),
-                    gpuPct: item.gpuPercent >= 1.0 ? Int(item.gpuPercent.rounded()) : nil,
-                    wakeups: item.wakeupsPerSec >= 100 ? Int(item.wakeupsPerSec.rounded()) : nil,
+                    name: Self.exportName(item.name, redacted: redacted),
+                    avgPct: Self.roundedInt(item.averageCPU) ?? 0,
+                    nowPct: Self.roundedInt(item.cpu) ?? 0,
+                    gpuPct: item.gpuPercent >= 1.0 ? Self.roundedInt(item.gpuPercent) : nil,
+                    wakeups: item.wakeupsPerSec >= 100 ? Self.roundedInt(item.wakeupsPerSec) : nil,
                     memMB: item.memoryMB > 0 ? item.memoryMB : nil,
-                    burnSec: item.burnSeconds >= 30 ? Int(item.burnSeconds.rounded()) : nil,
+                    burnSec: item.burnSeconds >= 30 ? Self.roundedInt(item.burnSeconds) : nil,
                     procs: item.processCount
                 )
             }
@@ -148,33 +150,49 @@ public struct CompactReport: Encodable, Sendable {
             .prefix(max(1, topLimit))
             .map { agent in
                 CompactAgent(
-                    id: agent.id,
-                    name: SamplingCatalog.sanitizeName(agent.name),
+                    id: SamplingCatalog.sanitizeName(agent.id),
+                    name: Self.exportName(agent.name, redacted: redacted),
                     kind: agent.kind,
-                    avgPct: Int(agent.averageCPU.rounded()),
-                    nowPct: Int(agent.cpu.rounded()),
+                    avgPct: Self.roundedInt(agent.averageCPU) ?? 0,
+                    nowPct: Self.roundedInt(agent.cpu) ?? 0,
                     memMB: agent.memoryMB > 0 ? agent.memoryMB : nil,
-                    burnSec: agent.burnSeconds >= 30 ? Int(agent.burnSeconds.rounded()) : nil,
+                    burnSec: agent.burnSeconds >= 30 ? Self.roundedInt(agent.burnSeconds) : nil,
                     procs: agent.processCount,
-                    workers: agent.workerNames.isEmpty ? nil : agent.workerNames.map { SamplingCatalog.sanitizeName($0) }
+                    workers: agent.workerNames.isEmpty ? nil : agent.workerNames.map { Self.exportName($0, redacted: redacted) }
                 )
             }
         self.agents = compactAgents.isEmpty ? nil : compactAgents
         self.orphans = snapshot.orphanedProcesses.prefix(3).map { proc in
             CompactOrphan(
-                name: SamplingCatalog.sanitizeName(proc.name),
+                name: Self.exportName(proc.name, redacted: redacted),
                 pid: redacted ? nil : proc.pid,
-                cpuPct: Int(proc.cpu.rounded()),
-                burnSec: Int(proc.burnSeconds.rounded())
+                cpuPct: Self.roundedInt(proc.cpu) ?? 0,
+                burnSec: Self.roundedInt(proc.burnSeconds) ?? 0
             )
         }
         self.notice = snapshot.notice
     }
 
+    private static func exportName(_ raw: String, redacted: Bool) -> String {
+        let clean = SamplingCatalog.sanitizeName(raw)
+        if redacted, clean.hasPrefix("Process ") {
+            let tail = clean.dropFirst("Process ".count)
+            if !tail.isEmpty && tail.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                return "Process"
+            }
+        }
+        return clean
+    }
+
+    private static func roundedInt(_ value: Double) -> Int? {
+        ThermalAssessment.safeInt(value)
+    }
+
     private static func round1(_ value: Double?) -> Double? {
         guard let value else { return nil }
         guard value.isFinite else { return value }
-        return (value * 10).rounded() / 10
+        let rounded = (value * 10).rounded() / 10
+        return rounded == 0 ? 0 : rounded
     }
 
     public func jsonData(pretty: Bool = false) throws -> Data {

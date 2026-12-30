@@ -33,15 +33,32 @@ enum ThermalAssessmentChecks {
         precondition(String(decoding: encodedHigh, as: UTF8.self) == "\"High\"")
         precondition(String(decoding: encodedWarn, as: UTF8.self) == "\"Warning\"")
 
-        // 3. TemperatureUnit & SamplingProfile pure rules.
+        // 3. TemperatureUnit, HeatScale, MemoryPressure, & SamplingProfile pure rules.
         precondition(abs(TemperatureUnit.fahrenheit.convert(0) - 32) < 0.001)
         precondition(abs(TemperatureUnit.fahrenheit.convert(100) - 212) < 0.001)
         precondition(TemperatureUnit.celsius.format(55.4, decimals: 1, includeUnit: true) == "55.4°C")
         precondition(TemperatureUnit.fahrenheit.format(50.0, decimals: 0, includeUnit: true) == "122°F")
+        precondition(TemperatureUnit.celsius.format(.nan, decimals: 1, includeUnit: true) == "—°C")
+        precondition(TemperatureUnit.celsius.format(.infinity, decimals: 1, includeUnit: true) == "—°C")
+        precondition(TemperatureUnit.celsius.format(-0.0, decimals: 1, includeUnit: false) == "0.0°")
+        precondition(TemperatureUnit.celsius.format(42.0, decimals: -2, includeUnit: false) == "42°")
+        precondition(TemperatureUnit.celsius.formatSlope(.nan) == "—°/m")
+        precondition(TemperatureUnit.celsius.formatSlope(-0.01) == "+0.0°/m")
+        precondition(TemperatureUnit.fahrenheit.formatSlope(1.0) == "+1.8°/m")
+        precondition(HeatScale.cpu.fraction(.nan) == 0 && HeatScale.cpu.fraction(.infinity) == 0 && HeatScale.cpu.fraction(-.infinity) == 0)
+        precondition(HeatScale.cpu.band(for: .nan).tone == .low)
+        precondition(HeatScale.cpu.formatValue(.nan, temperatureUnit: .celsius) == "—°C")
+        let fanScale = HeatScale.fan(minimum: 5000, maximum: 1200) // inverted bounds must not crash
+        precondition(fanScale.maximum > fanScale.minimum && !fanScale.bands.isEmpty)
+        precondition(fanScale.rangeText(fanScale.bands[0], temperatureUnit: .celsius).contains("rpm"))
+        precondition(MemoryPressure.warning.isElevated && MemoryPressure.critical.isElevated)
+        precondition(!MemoryPressure.normal.isElevated && !MemoryPressure.unavailable.isElevated)
         precondition(SamplingProfile.smart.interval(panelVisible: false, status: .ok, warmingUp: false) == 10)
         precondition(SamplingProfile.smart.interval(panelVisible: false, status: .warm, warmingUp: false) == 5)
         precondition(SamplingProfile.smart.interval(panelVisible: true, status: .ok, warmingUp: false) == 5)
         precondition(SamplingProfile.fast.interval(panelVisible: true, status: .ok, warmingUp: false) == 2)
+        precondition(SamplingProfile.balanced.interval(panelVisible: true, status: .ok, warmingUp: false) == 5)
+        precondition(SamplingProfile.saver.interval(panelVisible: false, status: .ok, warmingUp: false) == 10)
 
         // 4. ThermalBudget, slope, and GateResult.
         let now = Date(timeIntervalSince1970: 1_700_000_000)
@@ -83,6 +100,13 @@ enum ThermalAssessmentChecks {
         let critical = ThermalAssessment.budget(for: snap(cpu: 55, thermal: .critical))
         precondition(critical.level == .stop && critical.recommendedWorkers == 0 && critical.exitCode == 30)
         precondition(ThermalAssessment.budget(for: snap(cpu: nil, thermal: .normal)).level == .unknown)
+        for badCPU: Double in [.nan, .infinity, -.infinity, 0, 155] {
+            let badBudget = ThermalAssessment.budget(for: snap(cpu: badCPU, thermal: .normal))
+            precondition(badBudget.level == .unknown && !badBudget.reason.lowercased().contains("nan"),
+                         "Invalid CPU temp \(badCPU) must yield .unknown, got \(badBudget)")
+            let badGate = ThermalAssessment.gate(for: snap(cpu: badCPU, thermal: .normal), maxTempC: 80)
+            precondition(!badGate.allowed, "Invalid CPU temp \(badCPU) must never bypass gate maxTempC")
+        }
 
         let history = [
             HistoryPoint(date: now.addingTimeInterval(-60), cpu: 50, gpu: nil),
@@ -92,11 +116,22 @@ enum ThermalAssessmentChecks {
         ]
         precondition(ThermalAssessment.trendSlopePerMinute(history: history) == 6.0)
         precondition(ThermalAssessment.trendSlopePerMinute(history: Array(history.prefix(2))) == nil)
+        precondition(ThermalAssessment.trendSlopePerMinute(history: history.reversed()) == 6.0,
+                     "Out-of-order history must still compute accurate slope")
+        precondition(ThermalAssessment.trendSlopePerMinute(history: history, windowSeconds: 0) == nil)
+        let flatHistory = [
+            HistoryPoint(date: now.addingTimeInterval(-40), cpu: 50, gpu: nil),
+            HistoryPoint(date: now.addingTimeInterval(-20), cpu: 50, gpu: nil),
+            HistoryPoint(date: now, cpu: 50, gpu: nil)
+        ]
+        let flatSlope = ThermalAssessment.trendSlopePerMinute(history: flatHistory)
+        precondition(flatSlope == 0 && flatSlope?.sign == .plus, "Flat slope must normalize -0.0 to +0.0")
 
         precondition(ThermalAssessment.gate(for: snap(cpu: 72), maxTempC: 80).allowed)
         precondition(!ThermalAssessment.gate(for: snap(cpu: 84), maxTempC: 80).allowed)
         precondition(!ThermalAssessment.gate(for: snap(cpu: 84), maxTempC: nil, allowReduced: false).allowed)
         precondition(!ThermalAssessment.gate(for: snap(cpu: nil), maxTempC: 80).allowed)
+        precondition(!ThermalAssessment.gate(for: snap(cpu: 50), maxTempC: .nan).allowed)
 
         // 5. Contributor display projection (macOS system rollup, normalization, and severity).
         let sys1 = Contributor(id: "WindowServer", name: "WindowServer", cpu: 30, averageCPU: 25, processCount: 1)
@@ -121,6 +156,22 @@ enum ThermalAssessmentChecks {
         let sysRow = projected.rows[1]
         precondition(sysRow.isSystemSummary && sysRow.contributor.averageCPU == 45 && sysRow.displayedCPU == 4.5)
         precondition(sysRow.subtitle == "incl. WindowServer")
+        precondition(ThermalAssessment.projectContributors(from: obs, treeMode: false, normalizeByChip: true, limit: 0).rows.isEmpty)
+        precondition(ThermalAssessment.projectAgents(from: obs, normalizeByChip: true, limit: 0).rows.isEmpty)
+        precondition(ThermalAssessment.projectProcesses(from: obs, normalizeByChip: true, limit: 0).isEmpty)
+
+        // Plausible sensor temperature helper rejects 0°C, negative, >=150°C, and non-finite values.
+        for badTemp: Double? in [nil, 0, -5, 9.9, 150, 155, .nan, .infinity, -.infinity] {
+            precondition(ThermalAssessment.validTemperature(badTemp) == nil)
+        }
+        precondition(ThermalAssessment.validTemperature(10) == 10)
+        precondition(ThermalAssessment.validTemperature(149.9) == 149.9)
+
+        // Double(Int.max) rounds up to 2^63 in binary64 and must never trap in Int(...) formatters.
+        precondition(TemperatureUnit.celsius.format(Double(Int.max), decimals: 0, includeUnit: true) == "—°C")
+        let percentScale = HeatScale(0, 100, unit: "%", source: "test", [("Low", 50, "", .low), ("High", 100, "", .high)])
+        precondition(percentScale.formatValue(Double(Int.max)) == "—%")
+        precondition(percentScale.rangeText(Band(name: "Max", lower: 0, upper: Double(Int.max), scenario: "", tone: .high)) == "0–—%")
 
         print("Passed thermal assessment, typed pressure, budget, gate, and display projection checks.")
     }

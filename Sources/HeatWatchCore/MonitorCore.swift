@@ -16,7 +16,8 @@ public struct LiveHoldTimerAdapter: HoldTimerAdapter {
     public init() {}
     public func nowSeconds() -> Double { MonotonicClock.nowSeconds() }
     public func sleep(seconds: Double) async {
-        try? await Task.sleep(for: .seconds(seconds))
+        guard seconds.isFinite && seconds > 0 else { return }
+        try? await Task.sleep(for: .seconds(min(86_400, seconds)))
     }
 }
 
@@ -46,7 +47,7 @@ public final class HoldTimer {
 
     public func start(durationSeconds: Double, initialHolds: Set<TimerHold> = [], onExpire: @escaping () -> Void) {
         cancel()
-        self.remainingSeconds = max(0.05, durationSeconds)
+        self.remainingSeconds = durationSeconds.isFinite ? min(86_400, max(0.05, durationSeconds)) : 0.05
         self.holds = initialHolds
         self.onExpire = onExpire
         self.active = true
@@ -171,6 +172,9 @@ public struct ThermalAlertEngine: Sendable {
         let snapshot = observation.snapshot
         let status = ThermalAssessment.status(for: snapshot)
         let now = snapshot.date
+        if !lastAlertDate.isEmpty {
+            lastAlertDate = lastAlertDate.filter { now.timeIntervalSince($0.value) < cooldownSeconds && now >= $0.value }
+        }
         if let prev = lastEvaluated, now < prev || now.timeIntervalSince(prev) > 60 {
             hotSince = nil
         }
@@ -178,10 +182,11 @@ public struct ThermalAlertEngine: Sendable {
 
         var emitted: [ThermalAlert] = []
         if status == .critical || status == .warning {
+            hotSince = nil
             let temp = snapshot.cpuTemperature.map { unit.format($0, decimals: 0, includeUnit: true) } ?? "unavailable"
             let hotTarget = topActionableTarget(observation)
             if let alert = makeAlert(
-                category: "pressure",
+                category: status == .critical ? "pressure_critical" : "pressure",
                 title: status == .critical ? "Critical heat pressure" : "Elevated heat pressure",
                 body: "CPU \(temp). \(topHint(observation))",
                 now: now,
@@ -217,20 +222,26 @@ public struct ThermalAlertEngine: Sendable {
             hotSince = nil
         }
 
-        if let orphan = snapshot.orphanedProcesses.first, orphan.burnSeconds >= 300 {
-            let mins = max(1, Int((orphan.burnSeconds / 60).rounded()))
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        for orphan in snapshot.orphanedProcesses where orphan.burnSeconds.isFinite && orphan.burnSeconds >= 300 {
             let pCtrl = observation.controls.processControl(for: orphan.pid)
+            guard !pCtrl.isStopped else { continue }
+            let mins = max(1, ThermalAssessment.safeInt(orphan.burnSeconds / 60) ?? Int.max)
+            let cpuPct = orphan.cpu.isFinite ? Int(max(0, min(100_000, orphan.cpu)).rounded()) : 0
+            let actionable = pCtrl.isOwnUser && !pCtrl.isSystem
+                && pCtrl.bsdBirth != 0 && orphan.pid > 1 && orphan.pid != selfPID
             if let alert = makeAlert(
                 category: "orphan_\(orphan.pid)",
                 title: "Detached process using CPU",
-                body: "\(orphan.name) (PID \(orphan.pid)): \(Int(orphan.cpu.rounded()))% CPU, busy ~\(mins)m.",
+                body: "\(orphan.name) (PID \(orphan.pid)): \(cpuPct)% CPU, busy ~\(mins)m.",
                 now: now,
                 actionKind: .orphan,
-                targetPID: pCtrl.isOwnUser && !pCtrl.isSystem ? orphan.pid : nil,
-                targetBirth: pCtrl.bsdBirth,
+                targetPID: actionable ? orphan.pid : nil,
+                targetBirth: actionable ? pCtrl.bsdBirth : 0,
                 targetName: orphan.name
             ) {
                 emitted.append(alert)
+                break
             }
         }
 
@@ -238,15 +249,18 @@ public struct ThermalAlertEngine: Sendable {
     }
 
     private func topActionableTarget(_ observation: SampleObservation) -> (pid: Int32, birth: UInt64, name: String, isAgent: Bool)? {
+        let selfPID = ProcessInfo.processInfo.processIdentifier
         let snapshot = observation.snapshot
         if let agent = snapshot.agents.first(where: { $0.effectiveCPU >= ThermalAssessment.notableCPU }) {
             let ctrl = observation.controls.agentControl(for: agent.id)
-            if let pid = ctrl.primaryPID, ctrl.isOwnUser, !ctrl.isSystem, ctrl.primaryBSDBirth != 0 {
+            if let pid = ctrl.primaryPID, pid > 1, pid != selfPID,
+               ctrl.isOwnUser, !ctrl.isSystem, !ctrl.isStopped, ctrl.primaryBSDBirth != 0 {
                 return (pid, ctrl.primaryBSDBirth, agent.name, true)
             }
         }
         for (top, ctrl) in observation.controlledContributors {
-            if let pid = ctrl.primaryPID, ctrl.primaryBSDBirth != 0, ctrl.isOwnUser, !ctrl.isSystem,
+            if let pid = ctrl.primaryPID, pid > 1, pid != selfPID,
+               ctrl.primaryBSDBirth != 0, ctrl.isOwnUser, !ctrl.isSystem, !ctrl.isStopped,
                top.averageCPU >= ThermalAssessment.notableCPU {
                 return (pid, ctrl.primaryBSDBirth, top.name, false)
             }
@@ -256,11 +270,13 @@ public struct ThermalAlertEngine: Sendable {
 
     private func topHint(_ observation: SampleObservation) -> String {
         guard let top = observation.controlledContributors.first(where: {
-            !$0.control.isSystem && $0.contributor.averageCPU >= ThermalAssessment.notableCPU
+            !$0.control.isSystem && $0.contributor.averageCPU.isFinite
+                && $0.contributor.averageCPU >= ThermalAssessment.notableCPU
         })?.contributor else {
             return "Open HeatWatch for details."
         }
-        return "Likely contributor: \(top.name) (\(Int(top.averageCPU.rounded()))% avg)."
+        let avgPct = ThermalAssessment.safeInt(top.averageCPU) ?? Int.max
+        return "Likely contributor: \(top.name) (\(avgPct)% avg)."
     }
 
     private mutating func makeAlert(
@@ -356,6 +372,7 @@ public struct MonitorCore: Sendable {
             )
         }
         guard generation == expectedGeneration else {
+            pendingRefresh = false
             return SampleCompletionResult(
                 accepted: false, shouldResample: true, shouldPublishUI: false,
                 alerts: [], nextInterval: desiredInterval(profile: profile)
@@ -370,7 +387,7 @@ public struct MonitorCore: Sendable {
             }
         }
         latestObservation = observation
-        latestHistory.append(HistoryPoint(
+        let point = HistoryPoint(
             date: snapshot.date,
             cpu: snapshot.cpuTemperature,
             gpu: snapshot.gpuTemperature,
@@ -379,10 +396,15 @@ public struct MonitorCore: Sendable {
             thermalState: snapshot.thermalState,
             memoryPressure: snapshot.memoryPressure,
             swapUsedBytes: snapshot.memory.swapUsedBytes
-        ))
+        )
+        if let last = latestHistory.last, last.date == snapshot.date {
+            latestHistory[latestHistory.count - 1] = point
+        } else {
+            latestHistory.append(point)
+        }
         latestHistory.removeAll { snapshot.date.timeIntervalSince($0.date) > 3600 }
-        if latestHistory.count > 721 {
-            latestHistory.removeFirst(latestHistory.count - 721)
+        if latestHistory.count > 1801 {
+            latestHistory.removeFirst(latestHistory.count - 1801)
         }
 
         let alerts = alertEngine.evaluate(observation: observation, enabled: alertsEnabled, unit: unit)
@@ -390,6 +412,7 @@ public struct MonitorCore: Sendable {
         if shouldPublish { hasPublishedInitial = true }
 
         let shouldResample = pendingRefresh
+        pendingRefresh = false
         return SampleCompletionResult(
             accepted: true,
             shouldResample: shouldResample,

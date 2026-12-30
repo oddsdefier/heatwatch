@@ -141,6 +141,12 @@ enum MonitorAndAlertsChecks {
         let preSleepGen = core.beginRefresh()!
         core.handleWillSleep()
         precondition(core.beginRefresh() == nil, "Must not refresh while sleeping")
+        // Completing while still sleeping must be dropped and not request resample.
+        let whileSleeping = core.completeSample(
+            makeObservation(date: t0.addingTimeInterval(15), cpu: 88), forGeneration: preSleepGen,
+            profile: .smart, alertsEnabled: false, unit: .celsius
+        )
+        precondition(!whileSleeping.accepted && !whileSleeping.shouldResample)
         core.handleDidWake()
         precondition(core.latestObservation == nil && core.latestHistory.isEmpty)
         let stale = core.completeSample(
@@ -148,6 +154,25 @@ enum MonitorAndAlertsChecks {
             profile: .smart, alertsEnabled: false, unit: .celsius
         )
         precondition(!stale.accepted && stale.shouldResample && core.latestObservation == nil)
+
+        // 5. History cap stays bounded at 1801 points and deduplicates identical timestamps.
+        var capCore = MonitorCore()
+        for i in 0..<1805 {
+            let gen = capCore.beginRefresh()!
+            _ = capCore.completeSample(
+                makeObservation(date: t0.addingTimeInterval(Double(i * 2)), cpu: 50),
+                forGeneration: gen, profile: .fast, alertsEnabled: false, unit: .celsius
+            )
+        }
+        precondition(capCore.latestHistory.count == 1801, "History must cap at 1801 points, got \(capCore.latestHistory.count)")
+        let dupGen = capCore.beginRefresh()!
+        let lastDate = capCore.latestHistory.last!.date
+        _ = capCore.completeSample(
+            makeObservation(date: lastDate, cpu: 55),
+            forGeneration: dupGen, profile: .fast, alertsEnabled: false, unit: .celsius
+        )
+        precondition(capCore.latestHistory.count == 1801 && capCore.latestHistory.last?.cpu == 55,
+                     "Duplicate timestamp must replace in place")
     }
 
     private static func checkThermalAlertEngine() {
@@ -171,16 +196,34 @@ enum MonitorAndAlertsChecks {
         precondition(engine.evaluate(observation: makeObservation(date: t0.addingTimeInterval(150), cpu: 88),
                                      enabled: true, unit: .celsius).isEmpty)
 
-        // Elevated pressure fires immediately with Fahrenheit formatting when requested.
+        // Elevated pressure fires immediately with Fahrenheit formatting when requested,
+        // and escalating to .critical is NOT silenced by .warning cooldown.
         let pressureAlerts = engine.evaluate(observation: makeObservation(date: t0.addingTimeInterval(160), cpu: 50, thermal: .high),
                                              enabled: true, unit: .fahrenheit)
         precondition(pressureAlerts.count == 1 && pressureAlerts[0].category == "pressure" && pressureAlerts[0].body.contains("122°F"))
+        let criticalAlerts = engine.evaluate(observation: makeObservation(date: t0.addingTimeInterval(170), cpu: 60, thermal: .critical),
+                                             enabled: true, unit: .celsius)
+        precondition(criticalAlerts.count == 1 && criticalAlerts[0].category == "pressure_critical",
+                     "Critical pressure must alert even while warning pressure is on cooldown")
 
-        // Detached orphan burning >= 300s triggers alert, and expired keys prune after 600s.
-        let orphan = ProcessReading(pid: 4321, name: "node", app: "node", cpu: 90, burnSeconds: 320, isOrphaned: true)
-        let orphanAlerts = engine.evaluate(observation: makeObservation(date: t0.addingTimeInterval(900), cpu: 55, orphans: [orphan]),
-                                           enabled: true, unit: .celsius)
-        precondition(orphanAlerts.count == 1 && orphanAlerts[0].category == "orphan_4321")
+        // Stopped orphans are skipped while an actionable orphan still alerts,
+        // and expired keys prune after 600s.
+        let stoppedOrphan = ProcessReading(pid: 4320, name: "stopped", app: "stopped", cpu: 95, burnSeconds: 400, isOrphaned: true)
+        let activeOrphan = ProcessReading(pid: 4321, name: "node", app: "node", cpu: 90, burnSeconds: 320, isOrphaned: true)
+        let baseObs = makeObservation(date: t0.addingTimeInterval(900), cpu: 55, orphans: [stoppedOrphan, activeOrphan])
+        let orphanObs = SampleObservation(
+            snapshot: baseObs.snapshot,
+            controls: ControlIndex(
+                byApp: baseObs.controls.byApp,
+                byTreeApp: baseObs.controls.byTreeApp,
+                byPID: [
+                    4320: ProcessControl(ppid: 1, bsdBirth: 10, isOwnUser: true, isStopped: true),
+                    4321: ProcessControl(ppid: 1, bsdBirth: 11, isOwnUser: true, isStopped: false)
+                ]
+            )
+        )
+        let orphanAlerts = engine.evaluate(observation: orphanObs, enabled: true, unit: .celsius)
+        precondition(orphanAlerts.count == 1 && orphanAlerts[0].category == "orphan_4321" && orphanAlerts[0].targetPID == 4321)
         precondition(engine.trackedAlertCount == 1, "Expired pressure/hot cooldown keys must prune after 600s")
     }
 
@@ -227,6 +270,15 @@ enum MonitorAndAlertsChecks {
         adapter.fireNextSleep()
         await waitUntil { expired == 1 }
         precondition(expired == 1 && !timer.isRunning)
+
+        // Non-finite or non-positive durations clamp safely and cancel() suppresses expiration.
+        timer.start(durationSeconds: .infinity) { expired += 1 }
+        await waitUntil { adapter.sleepCount == 3 }
+        precondition(adapter.scheduledSleeps[2].isFinite && adapter.scheduledSleeps[2] <= 86_400)
+        timer.cancel()
+        adapter.fireNextSleep()
+        await Task.yield()
+        precondition(expired == 1, "Cancelled timer must not fire")
         adapter.drainAllSleeps()
     }
 }

@@ -1,7 +1,6 @@
 import AppKit
 import Combine
 import SwiftUI
-import Charts
 import HeatWatchCore
 
 enum CopyState {
@@ -48,6 +47,7 @@ final class Monitor: ObservableObject {
     private var started = false
     var onUpdate: ((Snapshot?) -> Void)?
     var onSleep: (() -> Void)?
+    var hasReadings: Bool { core.latestObservation != nil || observation != nil }
 
     init(
         preferences: Preferences = .shared,
@@ -103,9 +103,14 @@ final class Monitor: ObservableObject {
     }
 
     func stop() {
+        started = false
         timer?.invalidate()
         timer = nil
         currentInterval = 0
+        cancellables.removeAll()
+        copyResetTimer.cancel()
+        preferences.onAlertsEnabled = nil
+        notifications.onAction = nil
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         if let thermalObserver {
             NotificationCenter.default.removeObserver(thermalObserver)
@@ -235,10 +240,11 @@ final class Monitor: ObservableObject {
     }
 
     func refresh() {
+        guard started else { return }
         guard let expectedGeneration = core.beginRefresh() else { return }
         Task { [weak self, worker] in
             let result = await worker.sample(generation: expectedGeneration)
-            guard let self else { return }
+            guard let self, self.started else { return }
             let completion = self.core.completeSample(
                 result,
                 forGeneration: expectedGeneration,
@@ -249,15 +255,16 @@ final class Monitor: ObservableObject {
             if completion.accepted {
                 self.notifications.deliver(completion.alerts)
                 self.runGuard(on: result)
-                await self.syncThrottledPIDs()
                 if completion.shouldPublishUI {
+                    await self.syncThrottledPIDs()
+                    guard self.started, !self.core.sleeping, self.core.generation == expectedGeneration else { return }
                     self.observation = result
                     self.history = self.core.latestHistory
                 }
                 self.onUpdate?(result.snapshot)
                 self.rescheduleTimerIfNeeded()
             }
-            if completion.shouldResample {
+            if completion.shouldResample, self.started {
                 self.refresh()
             }
         }
@@ -281,8 +288,9 @@ final class Monitor: ObservableObject {
         refresh()
     }
 
-    func copyReadings(format: ExportFormat = .compact) {
-        guard let current = core.latestObservation ?? observation else { return }
+    @discardableResult
+    func copyReadings(format: ExportFormat = .compact) -> Bool {
+        guard let current = core.latestObservation ?? observation else { return false }
         copyResetTimer.cancel()
         do {
             let data: Data
@@ -299,12 +307,22 @@ final class Monitor: ObservableObject {
             copyState = NSPasteboard.general.setString(String(decoding: data, as: UTF8.self), forType: .string)
                 ? .copied : .failed
         } catch { copyState = .failed }
+        let succeeded = copyState == .copied
+        NSAccessibility.post(
+            element: NSApp as Any,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: succeeded ? "Copied readings to clipboard." : "Could not copy readings.",
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue
+            ]
+        )
         var holds: Set<TimerHold> = []
         if !panelVisible { holds.insert(.panelHidden) }
         if copyHovered { holds.insert(.hover) }
         copyResetTimer.start(durationSeconds: 1.8, initialHolds: holds) { [weak self] in
             self?.copyState = .idle
         }
+        return succeeded
     }
 }
 
@@ -323,6 +341,14 @@ final class PanelShortcutsBridge: ObservableObject {
         copyPulseTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
             if !Task.isCancelled { self?.copyShortcutPressed = false }
+        }
+    }
+
+    func reset() {
+        copyPulseTask?.cancel()
+        copyPulseTask = nil
+        if copyShortcutPressed {
+            copyShortcutPressed = false
         }
     }
 
@@ -391,7 +417,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastStatusTintKind: Int = -1
     private var lastStatusTitle: String?
     private var lastStatusToolTip: String?
+    private var lastStatusAccessibilityValue: String?
     private var panelVisibleTarget = false
+    private var isTerminating = false
     private var transitionGeneration = 0
     private var cancellables: Set<AnyCancellable> = []
 
@@ -399,14 +427,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApplication.shared.setActivationPolicy(.accessory)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "thermometer.medium", accessibilityDescription: "HeatWatch")
             button.imagePosition = .imageLeading
             button.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
-            button.title = " —°"
+            button.setAccessibilityLabel("HeatWatch")
             button.target = self
             button.action = #selector(handleStatusBarClick(_:))
             button.sendAction(on: [.leftMouseDown, .rightMouseDown])
         }
+        renderStatusBar(nil)
 
         presentation.isOpen = false
         hosting = PanelHostingController(rootView: PanelRootView(
@@ -439,12 +467,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                   size.width > 0, size.height > 0 else { return }
             let current = panel.frame
             guard abs(current.width - size.width) > 0.5 || abs(current.height - size.height) > 0.5 else { return }
-            let topY = current.maxY
-            panel.setFrame(NSRect(x: current.minX,
-                                  y: round(topY - size.height),
-                                  width: size.width,
-                                  height: size.height),
-                           display: true)
+            let clamped = self.clampedPanelFrame(
+                rawOrigin: NSPoint(x: current.minX, y: round(current.maxY - size.height)),
+                size: size,
+                referencePoint: NSPoint(x: current.midX, y: current.midY),
+                fallbackScreen: panel.screen
+            )
+            panel.setFrame(clamped, display: true)
         }
 
         NotificationCenter.default.addObserver(
@@ -457,6 +486,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self,
             selector: #selector(hidePopoverArrow),
             name: NSPopover.willShowNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(screenParametersChanged),
+            name: NSApplication.didChangeScreenParametersNotification,
             object: nil
         )
 
@@ -475,7 +510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.renderStatusBar(snapshot)
         }
         monitor.onSleep = { [weak self] in
-            self?.hidePanel()
+            self?.hidePanel(immediate: true)
         }
         monitor.start()
         if CommandLine.arguments.contains("--show") {
@@ -484,6 +519,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isTerminating else { return .terminateLater }
+        isTerminating = true
+        hidePanel(immediate: true)
         Task { @MainActor [monitor] in
             await monitor.shutdown()
             sender.reply(toApplicationShouldTerminate: true)
@@ -492,6 +530,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NotificationCenter.default.removeObserver(self)
+        cancellables.removeAll()
+        hidePanel(immediate: true)
         removeGlobalClickMonitor()
         removeLocalKeyMonitor()
         monitor.stop()
@@ -504,6 +545,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updateStatusSymbol(nil)
             let title = preferences.menuBarStyle == .iconOnly ? "" : " —\(unit.label)"
             let tip = "HeatWatch · reading sensors"
+            let accessibilityValue = "Reading sensors"
             if lastStatusTitle != title {
                 lastStatusTitle = title
                 button.title = title
@@ -512,12 +554,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 lastStatusToolTip = tip
                 button.toolTip = tip
             }
+            if lastStatusAccessibilityValue != accessibilityValue {
+                lastStatusAccessibilityValue = accessibilityValue
+                button.setAccessibilityValue(accessibilityValue)
+            }
             return
         }
         let status = ThermalAssessment.status(for: snapshot)
         updateStatusSymbol(status)
-        let tempFull = snapshot.cpuTemperature.map { unit.format($0, decimals: 0, includeUnit: true) } ?? "—\(unit.label)"
-        let tempCompact = snapshot.cpuTemperature.map { unit.format($0, decimals: 0, includeUnit: false) } ?? "—°"
+        let validCPU = ThermalAssessment.validTemperature(snapshot.cpuTemperature)
+        let tempFull = validCPU.map { unit.format($0, decimals: 0, includeUnit: true) } ?? "—\(unit.label)"
+        let tempCompact = validCPU.map { unit.format($0, decimals: 0, includeUnit: false) } ?? "—°"
         let title: String
         switch preferences.menuBarStyle {
         case .full:
@@ -532,13 +579,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.title = title
         }
         var tip = "CPU average \(tempFull) · \(status.rawValue) · \(snapshot.chip)"
-        if let watts = snapshot.systemPowerWatts {
+        var accessibilityValue = "CPU average \(tempFull), \(status.rawValue)"
+        if let watts = snapshot.systemPowerWatts, watts.isFinite {
             tip += String(format: " · %.1f W", watts)
+            accessibilityValue += String(format: ", %.1f watts", watts)
         }
         tip += "\n\(status.guidance)"
         if lastStatusToolTip != tip {
             lastStatusToolTip = tip
             button.toolTip = tip
+        }
+        if lastStatusAccessibilityValue != accessibilityValue {
+            lastStatusAccessibilityValue = accessibilityValue
+            button.setAccessibilityValue(accessibilityValue)
         }
     }
 
@@ -568,7 +621,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func installGlobalClickMonitor() {
         guard globalClickMonitor == nil else { return }
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor in self?.handleOutsideClick() }
+            let clickPoint = NSEvent.mouseLocation
+            Task { @MainActor in self?.handleOutsideClick(at: clickPoint) }
         }
     }
 
@@ -605,7 +659,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guard !event.isARepeat else { return false }
 
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
 
         if event.keyCode == 53 && flags.isEmpty {
             dismissTopLayer()
@@ -643,8 +697,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                    textView.selectedRange().length > 0 {
                     return false
                 }
-                monitor.copyReadings(format: .compact)
-                shortcutsBridge.pulseCopyShortcut()
+                if monitor.copyReadings(format: .compact) {
+                    shortcutsBridge.pulseCopyShortcut()
+                }
                 return true
             case "r":
                 monitor.refresh()
@@ -662,8 +717,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if flags == [.command, .shift], chars == "c" {
-            monitor.copyReadings(format: .redacted)
-            shortcutsBridge.pulseCopyShortcut()
+            if monitor.copyReadings(format: .redacted) {
+                shortcutsBridge.pulseCopyShortcut()
+            }
             return true
         }
 
@@ -706,9 +762,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dismissIfOutside()
     }
 
-    private func handleOutsideClick() {
+    @objc private func screenParametersChanged() {
+        guard panelVisibleTarget, panel.isVisible else { return }
+        guard let button = statusItem.button, let buttonWindow = button.window else {
+            hidePanel(immediate: true)
+            return
+        }
+        let size = panel.frame.size
+        let buttonRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        let rawOrigin = NSPoint(
+            x: round(buttonRect.midX - size.width / 2),
+            y: round(buttonRect.minY - size.height - 6)
+        )
+        let targetFrame = clampedPanelFrame(
+            rawOrigin: rawOrigin,
+            size: size,
+            referencePoint: NSPoint(x: buttonRect.midX, y: buttonRect.midY),
+            fallbackScreen: buttonWindow.screen
+        )
+        presentation.anchorX = min(0.92, max(0.08, (buttonRect.midX - targetFrame.minX) / max(1, targetFrame.width)))
+        panel.setFrame(targetFrame, display: true)
+    }
+
+    private func clampedPanelFrame(
+        rawOrigin: NSPoint,
+        size: NSSize,
+        referencePoint: NSPoint,
+        fallbackScreen: NSScreen?
+    ) -> NSRect {
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(referencePoint) })
+            ?? fallbackScreen
+            ?? NSScreen.main
+        guard let visible = screen?.visibleFrame, visible != .zero else {
+            return NSRect(origin: rawOrigin, size: size)
+        }
+        let minX = visible.minX + 8
+        let maxX = max(minX, visible.maxX - size.width - 8)
+        let x = max(minX, min(rawOrigin.x, maxX))
+        let minY = visible.minY + 8
+        let maxY = max(minY, visible.maxY - size.height - 6)
+        let y = max(minY, min(rawOrigin.y, maxY))
+        return NSRect(x: x, y: y, width: size.width, height: size.height)
+    }
+
+    private func handleOutsideClick(at clickPoint: NSPoint) {
         guard panelVisibleTarget, NSApp.modalWindow == nil else { return }
-        let clickPoint = NSEvent.mouseLocation
         if let button = statusItem.button, let buttonWindow = button.window {
             let buttonRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
             if buttonRect.contains(clickPoint) { return }
@@ -725,20 +823,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hidePanel()
     }
 
-    private func hidePanel() {
-        guard panelVisibleTarget else { return }
+    private func hidePanel(immediate: Bool = false) {
+        guard panelVisibleTarget || (immediate && panel != nil && (panel.isVisible || monitor.panelVisible)) else {
+            return
+        }
         panelVisibleTarget = false
         transitionGeneration += 1
         let expectedGen = transitionGeneration
         removeGlobalClickMonitor()
         removeLocalKeyMonitor()
+        shortcutsBridge.reset()
         statusItem.button?.highlight(false)
         panel.ignoresMouseEvents = true
         dismissOpenPopovers()
 
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         presentation.isOpen = false
+        if immediate {
+            panel.orderOut(nil)
+            monitor.setPanelVisible(false)
+            return
+        }
 
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let delay = reduceMotion ? 0.14 : 0.15
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.transitionGeneration == expectedGen, !self.panelVisibleTarget else { return }
@@ -761,18 +867,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let height = max(240, fitted.height)
 
         let buttonRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
-        let screen = (buttonWindow.screen ?? NSScreen.main)?.visibleFrame ?? .zero
-        var x = round(buttonRect.midX - width / 2)
-        if screen != .zero {
-            x = max(screen.minX + 8, min(x, screen.maxX - width - 8))
-        }
-        var targetY = round(buttonRect.minY - height - 6)
-        if screen != .zero {
-            targetY = max(screen.minY + 8, targetY)
-        }
-        let targetFrame = NSRect(x: x, y: targetY, width: width, height: height)
+        let targetFrame = clampedPanelFrame(
+            rawOrigin: NSPoint(x: round(buttonRect.midX - width / 2), y: round(buttonRect.minY - height - 6)),
+            size: NSSize(width: width, height: height),
+            referencePoint: NSPoint(x: buttonRect.midX, y: buttonRect.midY),
+            fallbackScreen: buttonWindow.screen
+        )
 
-        let anchorX = min(0.92, max(0.08, (buttonRect.midX - x) / width))
+        let anchorX = min(0.92, max(0.08, (buttonRect.midX - targetFrame.minX) / width))
         presentation.anchorX = anchorX
 
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -821,7 +923,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         let copyItem = NSMenuItem(title: "Copy compact JSON", action: #selector(menuCopyCompact), keyEquivalent: "")
         copyItem.target = self
-        copyItem.isEnabled = monitor.observation != nil
+        copyItem.isEnabled = monitor.hasReadings
         menu.addItem(copyItem)
 
         let refreshItem = NSMenuItem(title: "Refresh now", action: #selector(menuRefreshNow), keyEquivalent: "")

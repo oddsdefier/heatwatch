@@ -86,6 +86,35 @@ enum WorkloadInspectorChecks {
         let compactJSON = String(decoding: try CompactReport(observation: obs, redacted: true).jsonData(), as: UTF8.self)
         precondition(compactJSON.contains("\"gpuPct\":40") && !compactJSON.contains("/Applications/"))
 
+        // SubsystemRole.classify covers all roles and guards non-finite GPU%.
+        precondition(SubsystemRole.classify(processName: "Brave Helper (GPU)", ownerName: "Brave", hasGPUClient: false, gpuPercent: 0) == .gpuCompositor)
+        precondition(SubsystemRole.classify(processName: "Brave Helper (Renderer)", ownerName: "Brave", hasGPUClient: false, gpuPercent: 0) == .renderer)
+        precondition(SubsystemRole.classify(processName: "Brave Helper (Plugin)", ownerName: "Brave", hasGPUClient: false, gpuPercent: 0) == .plugin)
+        precondition(SubsystemRole.classify(processName: "Brave Helper", ownerName: "Brave", hasGPUClient: false, gpuPercent: .infinity) == .helper)
+        precondition(SubsystemRole.classify(processName: "Brave", ownerName: "Brave", hasGPUClient: false, gpuPercent: .infinity) == .main)
+        precondition(SubsystemRole.classify(processName: "node", ownerName: "Brave", hasGPUClient: false, gpuPercent: 0) == .worker)
+
+        // Non-browser apps whose names contain "arc", "edge", or "zen" as substrings must not receive browser tips.
+        for nonBrowser in ["Archive Utility", "Ledger Live", "Zendesk"] {
+            let item = Contributor(id: nonBrowser, name: nonBrowser, cpu: 50, averageCPU: 50, processCount: 2, memoryMB: 300)
+            let nonBrowserReport = WorkloadInspector.analyze(contributor: item, workload: nil, snapshot: obs.snapshot)
+            precondition(nonBrowserReport.browserTip == nil, "\(nonBrowser) must not match browser tips")
+        }
+
+        // .unavailable memory pressure must not trigger a memory_paging driver, and .hot drivers rank ahead of .warm.
+        var unavailSnap = obs.snapshot
+        unavailSnap.memoryPressure = .unavailable
+        let largeWarm = Contributor(
+            id: "App", name: "App", cpu: 30, averageCPU: 30, processCount: 2,
+            memoryMB: 4096, gpuPercent: 12, systemCPUPercent: 15, wakeupsPerSec: 400,
+            pageinsPerSec: 0, diskWriteMBPerSec: 20.0
+        )
+        let prioritized = WorkloadInspector.analyze(contributor: largeWarm, workload: nil, snapshot: unavailSnap)
+        precondition(!prioritized.drivers.contains { $0.id == "memory_paging" },
+                     ".unavailable memory pressure must not emit a memory_paging driver")
+        precondition(prioritized.drivers.first?.id == "disk_writes" && prioritized.drivers.first?.severity == .hot,
+                     ".hot disk_writes driver must rank ahead of .warm drivers: \(prioritized.drivers.map(\.id))")
+
         print("Passed per-PID GPU attribution, subsystem classification, and WorkloadInspector checks.")
     }
 }

@@ -29,12 +29,16 @@ enum SharingChecks {
             ]
         )
 
-        func snapshot(temperature: Double?) -> Snapshot {
+        func snapshot(
+            temperature: Double?,
+            contributors: [Contributor] = [contributor],
+            agents: [AgentContributor] = []
+        ) -> Snapshot {
             Snapshot(date: date, chip: "Test chip", sensors: [], cpuTemperature: temperature,
                      cpuPeak: temperature, gpuTemperature: nil, batteryTemperature: nil,
                      fanRPM: nil, gpuUsage: nil, charging: nil, systemPowerWatts: 15.2,
                      memoryPressure: .normal, cpuCores: 10, thermalState: .normal,
-                     contributors: [contributor], treeContributors: [contributor],
+                     contributors: contributors, treeContributors: contributors, agents: agents,
                      processes: [orphan], orphanedProcesses: [orphan], observedProcesses: 3,
                      sampleSeconds: 5, evidenceSeconds: 30,
                      explanation: "Likely contributors, not proven causes.",
@@ -102,6 +106,31 @@ enum SharingChecks {
         let redactedData = try CompactReport(observation: obs, redacted: true).jsonData(pretty: false)
         let redactedText = String(decoding: redactedData, as: UTF8.self)
         precondition(!redactedText.contains("9001"), "Redacted compact report must strip PIDs")
+
+        // Redaction must strip "Process <pid>" placeholder names and sanitize agent IDs.
+        let pidNamedSnap = snapshot(
+            temperature: 40,
+            contributors: [
+                Contributor(id: "p:4242", name: "Process 4242", cpu: 50, averageCPU: 50, processCount: 1)
+            ],
+            agents: [
+                AgentContributor(id: "bad\nid\u{202E}", name: "Agent\t1", kind: .codingAgent, cpu: 30, averageCPU: 30, processCount: 1, memoryMB: 100)
+            ]
+        )
+        let pidNamedRedacted = String(decoding: try CompactReport(snapshot: pidNamedSnap, redacted: true).jsonData(pretty: false), as: UTF8.self)
+        precondition(!pidNamedRedacted.contains("4242"), "Redacted compact report must strip PIDs embedded in Process <pid> names: \(pidNamedRedacted)")
+        precondition(!pidNamedRedacted.contains("\\n") && !pidNamedRedacted.contains("\u{202E}"),
+                     "Compact report must sanitize agent IDs: \(pidNamedRedacted)")
+
+        // Non-finite contributor sub-metrics must not crash Int(...) conversions during CompactReport construction.
+        let nonFiniteSub = snapshot(
+            temperature: 40,
+            contributors: [
+                Contributor(id: "c", name: "App", cpu: 20, averageCPU: 20, processCount: 1, memoryMB: 100, diskMBPerSec: .nan, burnSeconds: .infinity, gpuPercent: .infinity, wakeupsPerSec: .infinity)
+            ]
+        )
+        let safeSub = CompactReport(snapshot: nonFiniteSub, redacted: false)
+        precondition(safeSub.likelyContributors.count == 1 && safeSub.likelyContributors[0].memMB == 100)
 
         let missing = try SharedReadings(snapshot: snapshot(temperature: nil), history: []).jsonData()
         let missingRoot = try JSONSerialization.jsonObject(with: missing) as! [String: Any]

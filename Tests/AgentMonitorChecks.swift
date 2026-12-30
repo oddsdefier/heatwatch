@@ -149,6 +149,28 @@ enum AgentMonitorChecks {
             executablePath: "/usr/local/bin/amp",
             applicationPath: nil
         ) == nil)
+        // Amp matched when thread title is "amp" and executable lives under an amp/sourcegraph path.
+        precondition(AgentCatalog.match(
+            name: "node",
+            app: "node",
+            executablePath: "/Users/me/.amp/bin/node",
+            applicationPath: nil,
+            title: "amp"
+        )?.id == "amp")
+        // Strict companion path check must reject unrelated substrings like /projects/claude-notes/.
+        precondition(AgentCatalog.match(
+            name: "helper",
+            app: "Claude",
+            executablePath: "/Users/me/projects/claude-notes/helper",
+            applicationPath: nil
+        ) == nil)
+        // bundleBasename must only strip trailing .app (not arbitrary 4-char suffixes).
+        precondition(AgentCatalog.match(
+            name: "tool",
+            app: "tool",
+            executablePath: "/Applications/Cursor.bak/tool",
+            applicationPath: "/Applications/Cursor.bak"
+        ) == nil)
 
         // Each path comes from a real install layout.
         let expected: [(path: String, app: String?, id: String?)] = [
@@ -412,6 +434,23 @@ enum AgentMonitorChecks {
         precondition(report.recommendedWorkers >= 1 && report.recommendedWorkers <= 4)
         precondition(report.guardrailSnippet.contains("OLLAMA_NUM_PARALLEL"))
         precondition(!report.recommendations.isEmpty)
+        // Charging with hot battery (39C) and high CPU must surface charging-heat in the top 3 recommendations.
+        precondition(report.recommendations.contains { $0.id == "charging-heat" },
+                     "Charging heat recommendation must appear in top 3: \(report.recommendations.map(\.id))")
+
+        // .unavailable memory pressure must NOT claim elevated memory pressure.
+        let unavailMemSnap = Snapshot(
+            date: now, chip: "Apple M4", sensors: [], cpuTemperature: 60, cpuPeak: 65,
+            gpuTemperature: 50, batteryTemperature: 32, fanRPM: 1800, fanCount: 1,
+            gpuUsage: 10, charging: false, systemPowerWatts: 18.0, memoryPressure: .unavailable,
+            cpuCores: 10, performanceCores: 4, efficiencyCores: 6, thermalState: .normal,
+            contributors: [], treeContributors: [], agents: [ollama],
+            processes: [], orphanedProcesses: [], observedProcesses: 10,
+            sampleSeconds: 5, evidenceSeconds: 30, explanation: "Warm", notice: nil
+        )
+        let unavailMemReport = AgentAdvisor.analyze(agent: ollama, snapshot: unavailMemSnap)
+        precondition(!unavailMemReport.observedPatterns.contains { $0.lowercased().contains("unavailable memory pressure") },
+                     "Unavailable memory pressure must not be flagged as elevated")
         let gemini = AgentContributor(
             id: "gemini-cli", name: "Gemini CLI", kind: .codingAgent,
             cpu: 50, averageCPU: 0, processCount: 1, memoryMB: 100

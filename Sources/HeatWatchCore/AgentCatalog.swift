@@ -28,8 +28,8 @@ public struct AgentMatch: Equatable, Hashable, Sendable {
     }
 }
 
-/// Curated zero-argument AI agent detector. Inspects only executable basenames, `.app` bundle names,
-/// main-thread names set by scripts, and companion directory prefixes—never reads command arguments, browser URLs, or credentials.
+/// Zero-argument AI agent detector. Inspects only executable basenames, `.app` bundle names,
+/// main-thread names set by scripts, and companion directory prefixes. Never reads command arguments, browser URLs, or credentials.
 public enum AgentCatalog {
     /// Shell command that starts a coding agent. Most agents use their ID.
     public static func commandName(forAgentID id: String) -> String {
@@ -51,9 +51,9 @@ public enum AgentCatalog {
         var lowerPath = executablePath.map(asciiLowercased) ?? ""
 
         return lowerPath.withUTF8 { pathBytes in
+            let lowerBundle = applicationPath.map { asciiLowercased(bundleBasename(from: $0)) }
             // 0. A desktop app's own executable shares its CLI's name, such as Claude or Gemini.
-            if let applicationPath {
-                let lowerBundle = asciiLowercased(bundleBasename(from: applicationPath))
+            if let lowerBundle {
                 if lowerBundle == lowerName, !utf8Contains(pathBytes, "/claude-code/"),
                    let bundleMatch = matchBundle(lowerBundle) {
                     return bundleMatch
@@ -66,23 +66,27 @@ public enum AgentCatalog {
             }
 
             // Scripts under a shared runtime such as Node are known only by the title they set.
-            if !title.isEmpty, let titleMatch = matchTitle(asciiLowercased(title)) {
+            if !title.isEmpty, let titleMatch = matchTitle(asciiLowercased(title), pathBytes: pathBytes) {
                 return titleMatch
             }
 
             // 2. App bundles (IDEs, desktop AI apps, local LLM apps).
-            if let applicationPath {
-                let bundleName = bundleBasename(from: applicationPath)
-                if let bundleMatch = matchBundle(asciiLowercased(bundleName)) {
+            if let lowerBundle {
+                if let bundleMatch = matchBundle(lowerBundle) {
                     return bundleMatch
                 }
             } else if !pathBytes.isEmpty {
                 let lowerApp = asciiLowercased(app)
                 if let appMatch = matchBundle(lowerApp) {
                     // Only match non-bundle app name when executable path confirms it belongs to that app's companion path.
-                    var needle = "/\(lowerApp)/"
-                    let confirmed = needle.withUTF8 { needleBytes in
-                        utf8Contains(pathBytes, needleBytes)
+                    let needles = [
+                        "/application support/\(lowerApp)/",
+                        "/.\(lowerApp)/",
+                        "/\(lowerApp).app/"
+                    ]
+                    let confirmed = needles.contains { candidate in
+                        var needle = candidate
+                        return needle.withUTF8 { utf8Contains(pathBytes, $0) }
                     }
                     if confirmed {
                         return appMatch
@@ -136,8 +140,11 @@ public enum AgentCatalog {
         } else {
             lastComponent = slice
         }
-        if let dot = lastComponent.lastIndex(of: "."), dot > lastComponent.startIndex {
-            return lastComponent[..<dot]
+        if lastComponent.count > 4 {
+            let suffixStart = lastComponent.index(lastComponent.endIndex, offsetBy: -4)
+            if asciiLowercased(lastComponent[suffixStart...]) == ".app" {
+                return lastComponent[..<suffixStart]
+            }
         }
         return lastComponent
     }
@@ -258,12 +265,12 @@ public enum AgentCatalog {
         return nil
     }
 
-    private static func matchTitle(_ lowerTitle: String) -> AgentMatch? {
+    private static func matchTitle(_ lowerTitle: String, pathBytes: UnsafeBufferPointer<UInt8>) -> AgentMatch? {
         // A plain `hermes` executable can also be the React Native engine, so only the title counts.
         if lowerTitle == "hermes" {
             return AgentMatch(id: "hermes", name: "Hermes", kind: .codingAgent)
         }
-        return matchBinary(lowerName: lowerTitle, pathBytes: UnsafeBufferPointer(start: nil, count: 0))
+        return matchBinary(lowerName: lowerTitle, pathBytes: pathBytes)
     }
 
     private static func matchBundle(_ lowerBundle: String) -> AgentMatch? {

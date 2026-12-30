@@ -109,6 +109,7 @@ struct Dashboard: View {
             Rectangle()
                 .fill(Theme.divider(scheme))
                 .frame(height: Theme.hairline(displayScale))
+                .accessibilityHidden(true)
             footer
                 .padding(.horizontal, Metrics.inset - 6)
                 .padding(.vertical, 10)
@@ -135,12 +136,14 @@ struct Dashboard: View {
         .onChange(of: monitor.panelVisible) { _, visible in
             actions.setPanelVisible(visible)
             if !visible {
+                popovers.dismissAll()
                 rowOrder.reset()
                 chartScrub.reset()
                 actions.disarmInlineAction()
             }
         }
         .onChange(of: viewState.viewMode) { _, _ in
+            popovers.dismissAll()
             rowOrder.reset()
             actions.disarmInlineAction()
         }
@@ -220,6 +223,22 @@ struct Dashboard: View {
     private func hero(_ snapshot: Snapshot) -> some View {
         let status = ThermalAssessment.status(for: snapshot)
         let unit = preferences.temperatureUnit
+        let validCPU = ThermalAssessment.validTemperature(snapshot.cpuTemperature)
+        let validPeak = ThermalAssessment.validTemperature(snapshot.cpuPeak)
+        let validSlope = snapshot.cpuTrendPerMinute.flatMap { $0.isFinite ? $0 : nil }
+        let cpuSpoken: String = {
+            let temp = validCPU.map { unit.format($0, decimals: 1, includeUnit: true) } ?? "Unavailable"
+            var parts = ["CPU \(temp)"]
+            if validCPU != nil || status != .unavailable {
+                parts.append(status.rawValue)
+            }
+            if let slope = validSlope, abs(slope) >= 1.0 {
+                parts.append(unit.formatSlope(slope))
+            }
+            return parts.joined(separator: ", ")
+        }()
+        let peakSpoken = "Hottest core \(validPeak.map { unit.format($0, decimals: 1, includeUnit: true) } ?? "Unavailable")"
+
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 8) {
                 Text("CPU")
@@ -233,7 +252,7 @@ struct Dashboard: View {
                         .frame(width: 2, height: 2)
                         .accessibilityHidden(true)
                     pressureLabel(snapshot)
-                    if let clock = snapshot.cpuFrequencyGHz {
+                    if let clock = snapshot.cpuFrequencyGHz, clock.isFinite, clock > 0 {
                         ClockLabel(gigahertz: clock)
                     }
                 }
@@ -243,7 +262,9 @@ struct Dashboard: View {
                 }
                 if let hue = LegendTone.memoryAlert(snapshot.memoryPressure)?.hue {
                     MemoryChip(snapshot: snapshot, hue: hue, isActive: popovers.isPresented(.memory))
-                        .explainer(Explain.memory(snapshot, history: monitor.history), id: .memory, pressedScale: 0.97)
+                        .explainer("Memory", id: .memory, pressedScale: 0.97) {
+                            Explain.memory(snapshot, history: monitor.history)
+                        }
                 }
                 if snapshot.thermalState.isElevated {
                     pressureLabel(snapshot)
@@ -254,7 +275,7 @@ struct Dashboard: View {
 
             HStack(spacing: 8) {
                 HStack(spacing: 12) {
-                    if let cpu = snapshot.cpuTemperature {
+                    if let cpu = validCPU {
                         Text(unit.format(cpu, decimals: 1))
                             .font(TypeRamp.display)
                             .tracking(TypeRamp.displayTracking)
@@ -266,11 +287,12 @@ struct Dashboard: View {
                             .foregroundStyle(Theme.mutedText(scheme))
                     }
                     VStack(alignment: .leading, spacing: 2) {
-                        if snapshot.cpuTemperature != nil || status != .unavailable {
+                        if validCPU != nil || status != .unavailable {
                             HStack(spacing: 4) {
                                 if status == .warning || status == .critical {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .font(IconSize.micro)
+                                        .accessibilityHidden(true)
                                 }
                                 Text(status.rawValue)
                                     .font(TypeRamp.statusValue)
@@ -278,7 +300,7 @@ struct Dashboard: View {
                             .foregroundStyle(statusTint(status))
                             .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: status)
                         }
-                        if let slope = snapshot.cpuTrendPerMinute, abs(slope) >= 1.0 {
+                        if let slope = validSlope, abs(slope) >= 1.0 {
                             Text(unit.formatSlope(slope))
                                 .font(TypeRamp.readoutSmall)
                                 .foregroundStyle(Theme.mutedText(scheme))
@@ -287,7 +309,11 @@ struct Dashboard: View {
                 }
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
-                .explainer(Explain.cpu(snapshot, unit: unit), id: .cpu, hover: .soft, pressedScale: 0.995)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(cpuSpoken)
+                .explainer("CPU temperature", id: .cpu, hover: .soft, pressedScale: 0.995) {
+                    Explain.cpu(snapshot, unit: unit)
+                }
                 .help("CPU sensor details")
 
                 Spacer(minLength: 8)
@@ -296,19 +322,23 @@ struct Dashboard: View {
                     Text("Hottest core")
                         .font(TypeRamp.caption)
                         .foregroundStyle(Theme.mutedText(scheme))
-                    Text(snapshot.cpuPeak.map { unit.format($0, decimals: 1) } ?? "Unavailable")
-                        .font(snapshot.cpuPeak == nil ? TypeRamp.readout : TypeRamp.value)
-                        .foregroundStyle(snapshot.cpuPeak == nil ? Theme.mutedText(scheme) : Color.primary)
+                    Text(validPeak.map { unit.format($0, decimals: 1) } ?? "Unavailable")
+                        .font(validPeak == nil ? TypeRamp.readout : TypeRamp.value)
+                        .foregroundStyle(validPeak == nil ? Theme.mutedText(scheme) : Color.primary)
                 }
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
-                .explainer(Explain.peak(snapshot, unit: unit), id: .peak, hover: .soft, pressedScale: 0.995)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(peakSpoken)
+                .explainer("Hottest core", id: .peak, hover: .soft, pressedScale: 0.995) {
+                    Explain.peak(snapshot, unit: unit)
+                }
                 .help("Hottest CPU sensor now")
             }
             .frame(height: Metrics.readingHeight)
             .padding(.top, 4)
 
-            RangeBar(scale: .cpu, value: snapshot.cpuTemperature, thickness: Metrics.meterHeight, gaps: Theme.canvas(scheme), marker: true)
+            RangeBar(scale: .cpu, value: validCPU, thickness: Metrics.meterHeight, gaps: Theme.canvas(scheme), marker: true)
                 .padding(.top, 8)
         }
         .accessibilityElement(children: .contain)
@@ -320,7 +350,9 @@ struct Dashboard: View {
             chip: snapshot.chip,
             isActive: popovers.isPresented(.state)
         )
-        .explainer(Explain.state(snapshot), id: .state, pressedScale: 0.97)
+        .explainer("System pressure", id: .state, pressedScale: 0.97) {
+            Explain.state(snapshot)
+        }
     }
 
     private func statusTint(_ status: HeatStatus) -> Color {
@@ -336,12 +368,16 @@ struct Dashboard: View {
 
     private func instrumentBlock(_ snapshot: Snapshot) -> some View {
         let unit = preferences.temperatureUnit
-        let isFanless = snapshot.fanCount == 0 && snapshot.fanRPM == nil
-        let isStopped = snapshot.fanRPM == 0
+        let validGPU = ThermalAssessment.validTemperature(snapshot.gpuTemperature)
+        let validGPUUsage = snapshot.gpuUsage.flatMap { $0.isFinite ? max(0, min(100, $0)) : nil }
+        let validBattery = ThermalAssessment.validTemperature(snapshot.batteryTemperature)
+        let validFanRPM = snapshot.fanRPM.flatMap { $0.isFinite ? max(0, $0) : nil }
+        let isFanless = snapshot.fanCount == 0 && validFanRPM == nil
+        let isStopped = validFanRPM == 0
         let fanValue: String?
         if isFanless { fanValue = "Fanless" }
         else if isStopped { fanValue = "Stopped" }
-        else { fanValue = snapshot.fanRPM.map { "\(Int($0.rounded()))" } }
+        else { fanValue = validFanRPM.map { "\(Int(min(99_999, $0).rounded()))" } }
         let fanScale = HeatScale.fan(minimum: snapshot.fanMinimum, maximum: snapshot.fanMaximum)
         let hairline = Theme.hairline(displayScale)
 
@@ -355,15 +391,13 @@ struct Dashboard: View {
             ) {
                 Text("Trend")
                     .font(TypeRamp.title)
-                    .explainer(
+                    .explainer("Trend", id: .trend, hover: .pill) {
                         Explain.trend(
                             minutes: preferences.historyMinutes,
                             slope: snapshot.cpuTrendPerMinute,
                             unit: unit
-                        ),
-                        id: .trend,
-                        hover: .pill
-                    )
+                        )
+                    }
                 Segmented(
                     selection: $preferences.historyMinutes,
                     options: [
@@ -377,55 +411,58 @@ struct Dashboard: View {
             Rectangle()
                 .fill(Theme.divider(scheme))
                 .frame(height: hairline)
+                .accessibilityHidden(true)
 
             HStack(spacing: 0) {
                 SensorCell(
                     label: "GPU",
                     uppercase: true,
-                    value: snapshot.gpuTemperature.map { unit.format($0, decimals: 1) },
-                    isNumeric: snapshot.gpuTemperature != nil,
-                    detail: snapshot.gpuUsage.map { "\(Int($0.rounded()))%" },
+                    value: validGPU.map { unit.format($0, decimals: 1) },
+                    isNumeric: validGPU != nil,
+                    detail: validGPUUsage.map { "\(Int($0.rounded()))%" },
                     scale: .gpu,
-                    reading: snapshot.gpuTemperature,
+                    reading: validGPU,
                     isActive: popovers.isPresented(.gpu)
                 )
-                .explainer(Explain.gpu(snapshot, unit: unit), id: .gpu, pressedScale: 1.0)
+                .explainer("GPU temperature", id: .gpu, pressedScale: 1.0) {
+                    Explain.gpu(snapshot, unit: unit)
+                }
                 .help("GPU sensors")
 
                 SensorCell(
                     label: "Battery",
                     uppercase: false,
                     charging: snapshot.charging == true,
-                    value: snapshot.batteryTemperature.map { unit.format($0, decimals: 1) },
-                    isNumeric: snapshot.batteryTemperature != nil,
+                    value: validBattery.map { unit.format($0, decimals: 1) },
+                    isNumeric: validBattery != nil,
                     detail: nil,
                     scale: .battery,
-                    reading: snapshot.batteryTemperature,
+                    reading: validBattery,
                     isActive: popovers.isPresented(.battery)
                 )
-                .explainer(Explain.battery(snapshot, unit: unit), id: .battery, pressedScale: 1.0)
+                .explainer("Battery", id: .battery, pressedScale: 1.0) {
+                    Explain.battery(snapshot, unit: unit)
+                }
                 .help("Battery temperature")
 
                 SensorCell(
                     label: "Fan",
                     uppercase: false,
                     value: fanValue,
-                    isNumeric: !isFanless && !isStopped && snapshot.fanRPM != nil,
+                    isNumeric: !isFanless && !isStopped && validFanRPM != nil,
                     detail: isFanless || isStopped ? nil : "rpm",
                     scale: isFanless ? nil : fanScale,
-                    reading: snapshot.fanRPM,
+                    reading: validFanRPM,
                     isActive: popovers.isPresented(.fan)
                 )
-                .explainer(
+                .explainer("Fan", id: .fan, pressedScale: 1.0) {
                     Explain.fan(
-                        value: snapshot.fanRPM,
+                        value: validFanRPM,
                         minimum: snapshot.fanMinimum,
                         maximum: snapshot.fanMaximum,
                         count: snapshot.fanCount
-                    ),
-                    id: .fan,
-                    pressedScale: 1.0
-                )
+                    )
+                }
                 .help("Fan sensors")
             }
             .overlay {
@@ -441,6 +478,7 @@ struct Dashboard: View {
                     Color.clear.frame(maxWidth: .infinity)
                 }
                 .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
             .fixedSize(horizontal: false, vertical: true)
         }
@@ -453,15 +491,14 @@ struct Dashboard: View {
     private func contributorsSection(_ observation: SampleObservation) -> some View {
         let snapshot = observation.snapshot
         let collecting = snapshot.isWarmingUp
+        let warmProgress = snapshot.evidenceSeconds.isFinite ? max(0, min(snapshot.evidenceSeconds, 15)) : 0
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text("Likely contributors")
                     .font(TypeRamp.title)
-                    .explainer(
-                        Explain.contributors(snapshot, normalized: preferences.normalizeCPUByChip),
-                        id: .contributors,
-                        hover: .pill
-                    )
+                    .explainer("Likely contributors", id: .contributors, hover: .pill) {
+                        Explain.contributors(snapshot, normalized: preferences.normalizeCPUByChip)
+                    }
                 Spacer()
                 Segmented(
                     selection: $viewState.viewMode,
@@ -476,11 +513,15 @@ struct Dashboard: View {
 
             Group {
                 if collecting {
-                    ProgressView(value: min(snapshot.evidenceSeconds, 15), total: 15)
+                    ProgressView(value: warmProgress, total: 15)
                         .progressViewStyle(.linear)
                         .controlSize(.mini)
                         .tint(Theme.neutralBar(scheme))
-                        .explainer(Explain.collecting, id: .collecting)
+                        .accessibilityLabel("Collecting baseline")
+                        .accessibilityValue("\(Int((warmProgress / 15 * 100).rounded()))%")
+                        .explainer("Collecting baseline", id: .collecting) {
+                            Explain.collecting
+                        }
                 } else {
                     Color.clear
                 }
@@ -559,6 +600,7 @@ struct Dashboard: View {
                         ) {
                             Image(systemName: "chevron.right")
                                 .font(IconSize.micro)
+                                .accessibilityHidden(true)
                         }
                         .help(row.tooltip)
                     } else {
@@ -642,6 +684,7 @@ struct Dashboard: View {
                             .modifier(OriginPopoverReveal(edge: .trailing, skipAnimation: popovers.shouldSkipRevealAnimation))
                             .presentationBackground(Theme.raised(scheme))
                         }
+                        .onDisappear { popovers.dismissIfActive(workloadPopoverID) }
                     }
                 }
             }
@@ -794,7 +837,7 @@ struct Dashboard: View {
                         subtitle: row.subtitle,
                         fraction: row.barFraction,
                         value: row.displayedCPU,
-                        barTint: Theme.severityFill(row.severity, scheme),
+                        barTint: row.policy.isThrottled ? Theme.emerald(scheme) : Theme.severityFill(row.severity, scheme),
                         valueTint: row.isEmphasized ? Color.primary : Theme.mutedText(scheme),
                         dimmed: row.isDimmed,
                         hovered: isHovered,
@@ -978,6 +1021,7 @@ struct Dashboard: View {
                         .modifier(OriginPopoverReveal(edge: .trailing, skipAnimation: popovers.shouldSkipRevealAnimation))
                         .presentationBackground(Theme.raised(scheme))
                     }
+                    .onDisappear { popovers.dismissIfActive(popoverID) }
                 }
             }
         }
@@ -1012,12 +1056,15 @@ struct Dashboard: View {
     ) -> some View {
         let agent = row.agent
         let control = row.control
+        let hasSecondaryActions = !instances.isEmpty || (control.primaryPID != nil && canSignalCLI)
         Menu {
             Button("Optimize…", action: onOptimize)
             if canThrottle {
                 Button(row.isThrottled ? "Restore speed" : "Shift to E-cores", action: onThrottleToggle)
             }
-            Divider()
+            if hasSecondaryActions {
+                Divider()
+            }
             if !instances.isEmpty {
                 if actions.hasRegularWindowInstance(instances) {
                     Button("Show app") { actions.show(control) }
@@ -1029,7 +1076,7 @@ struct Dashboard: View {
                         monitor.refreshAndSyncThrottle()
                     }
                 }
-                Button("Force Quit app…", role: .destructive) {
+                Button(instances.count > 1 ? "Force Quit all \(instances.count) instances…" : "Force Quit app…", role: .destructive) {
                     actions.armQuitApp(rowID: rowID, name: agent.name, control: control, force: true) {
                         monitor.refreshAndSyncThrottle()
                     }
@@ -1322,7 +1369,9 @@ struct Dashboard: View {
                 tint: Theme.mutedText(scheme),
                 label: "Open Activity Monitor"
             ) {
-                NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
+                let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.ActivityMonitor")
+                    ?? URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app")
+                NSWorkspace.shared.open(url)
             }
 
             Spacer()
@@ -1350,12 +1399,15 @@ struct Dashboard: View {
             )
             .accessibilityLabel("About these readings")
             .help("About HeatWatch")
-            .explainer(Explain.about, id: .about, edge: .top, pressedScale: 0.97)
+            .explainer("About HeatWatch", id: .about, edge: .top, pressedScale: 0.97) {
+                Explain.about
+            }
 
             Rectangle()
                 .fill(Theme.divider(scheme))
                 .frame(width: Theme.hairline(displayScale), height: 14)
                 .padding(.horizontal, 4)
+                .accessibilityHidden(true)
 
             FooterButton(
                 symbol: "power",
@@ -1393,6 +1445,7 @@ private struct SettingsPopover: View {
             Text("Settings")
                 .font(TypeRamp.popoverTitle)
                 .tracking(TypeRamp.popoverTitleTracking)
+                .accessibilityAddTraits(.isHeader)
 
             VStack(alignment: .leading, spacing: 8) {
                 settingRow("Units", selection: $preferences.temperatureUnit, options: TemperatureUnit.allCases) {
@@ -1411,6 +1464,7 @@ private struct SettingsPopover: View {
             Rectangle()
                 .fill(Theme.divider(scheme))
                 .frame(height: Theme.hairline(displayScale))
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 6) {
                 SettingsToggleRow(
@@ -1432,14 +1486,16 @@ private struct SettingsPopover: View {
             Rectangle()
                 .fill(Theme.divider(scheme))
                 .frame(height: Theme.hairline(displayScale))
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("Agent guardrails")
                     .font(TypeRamp.title)
                     .padding(.bottom, 2)
+                    .accessibilityAddTraits(.isHeader)
                 SettingsToggleRow(
                     title: "Throttle hot agents",
-                    detail: "Shifts to E-cores after \(Int(AgentGuardEngine.hotThrottleDelaySeconds)) s of heat.",
+                    detail: "Shifts to E-cores after \(Int(AgentGuardEngine.hotThrottleDelaySeconds))s of heat.",
                     help: "Shifts a hot agent to E-cores. Undo below.",
                     isOn: $preferences.autoThrottleHotAgents
                 )
@@ -1609,13 +1665,15 @@ private struct DashboardSkeleton: View {
                         .frame(height: 28)
                 }
                 Color.clear.frame(height: 2)
-                ContributorSkeleton(active: active)
+                ContributorSkeleton(active: active, animate: false)
                     .frame(height: Metrics.listHeight, alignment: .top)
             }
             .padding(.top, Metrics.sectionGap)
         }
+        .accessibilityElement(children: .ignore)
         .opacity(pulse.pulsing && active && !reduceMotion ? 0.62 : 1.0)
         .onAppear { startBreathIfNeeded() }
+        .onDisappear { pulse.pulsing = false }
         .onChange(of: active) { _, _ in startBreathIfNeeded() }
         .onChange(of: reduceMotion) { _, _ in startBreathIfNeeded() }
     }
@@ -1643,6 +1701,7 @@ private struct DashboardSkeleton: View {
 
 private struct ContributorSkeleton: View {
     let active: Bool
+    var animate: Bool = true
     @StateObject private var pulse = PulseState()
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1675,14 +1734,17 @@ private struct ContributorSkeleton: View {
             }
         }
         .padding(.horizontal, -Metrics.rowBleed)
-        .opacity(pulse.pulsing && active && !reduceMotion ? 0.62 : 1.0)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Loading likely contributors")
+        .opacity(animate && pulse.pulsing && active && !reduceMotion ? 0.62 : 1.0)
         .onAppear { startBreathIfNeeded() }
+        .onDisappear { pulse.pulsing = false }
         .onChange(of: active) { _, _ in startBreathIfNeeded() }
         .onChange(of: reduceMotion) { _, _ in startBreathIfNeeded() }
     }
 
     private func startBreathIfNeeded() {
-        guard active, !reduceMotion else {
+        guard animate, active, !reduceMotion else {
             var transaction = Transaction()
             transaction.disablesAnimations = true
             withTransaction(transaction) {
@@ -1756,6 +1818,7 @@ struct StatusChip: View {
             if let systemImage {
                 Image(systemName: systemImage)
                     .font(IconSize.badge)
+                    .accessibilityHidden(true)
             }
             Text(text)
                 .font(TypeRamp.readoutSmall)
@@ -1768,6 +1831,7 @@ struct StatusChip: View {
         .fixedSize()
         .contentShape(Rectangle())
         .onHover { hover.hovering = $0 }
+        .onDisappear { hover.hovering = false }
         .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: lit)
     }
 }
@@ -1858,9 +1922,12 @@ private struct PressurePill: View {
                     }
                     .contentShape(Rectangle())
                     .onHover { hover.hovering = $0 }
+                    .onDisappear { hover.hovering = false }
                     .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: lit)
                     .help("Heat pressure: \(state.rawValue.lowercased())")
-                    .accessibilityLabel("\(chip), macOS heat pressure \(state.rawValue.lowercased())")
+                    .accessibilityLabel(chip.isEmpty
+                                        ? "macOS heat pressure \(state.rawValue.lowercased())"
+                                        : "\(chip), macOS heat pressure \(state.rawValue.lowercased())")
             }
         }
     }
@@ -1877,7 +1944,7 @@ private struct Segmented<Value: Hashable>: View {
     var body: some View {
         let thumbDepth = Theme.thumbElevation(scheme, displayScale: displayScale)
         HStack(spacing: 0) {
-            ForEach(options, id: \.0) { title, value, helpText in
+            ForEach(options, id: \.1) { title, value, helpText in
                 SegmentOption(
                     title: title,
                     helpText: helpText,
@@ -1892,6 +1959,7 @@ private struct Segmented<Value: Hashable>: View {
         }
         .padding(Metrics.segmentPadding)
         .fixedSize()
+        .accessibilityElement(children: .contain)
         // Only the thumb animates. The content that the selection drives sets its own motion.
         .animation(reduceMotion ? Motion.reducedFade : Motion.segment, value: selection)
     }
@@ -1970,6 +2038,7 @@ private struct SegmentOption: View {
         .focusable(false)
         .focusEffectDisabled()
         .onHover { hover.hovering = $0 }
+        .onDisappear { hover.hovering = false }
         .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: hover.hovering)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help(helpText ?? title)
@@ -2055,6 +2124,7 @@ private struct CopyFooterControl: View {
                         swapIcon("exclamationmark.triangle", active: copyState == .failed, color: tint)
                     }
                     .frame(width: 14, height: 14)
+                    .accessibilityHidden(true)
                     Text(copyState == .copied ? "Copied" : "Copy")
                         .font(TypeRamp.caption)
                         .foregroundStyle(disabled ? Theme.disabledText(scheme) : tint)
@@ -2091,6 +2161,7 @@ private struct CopyFooterControl: View {
                 .opacity(splitActive ? 1 : 0)
                 .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: splitActive)
                 .allowsHitTesting(false)
+                .accessibilityHidden(true)
 
             Menu {
                 Button("Copy compact JSON (⌘C)") { onSelect(.compact) }
@@ -2127,6 +2198,11 @@ private struct CopyFooterControl: View {
         }
         .padding(.leading, 2)
         .padding(.trailing, 4)
+        .onDisappear {
+            primaryHover.hovering = false
+            chevronHover.hovering = false
+            onHoverChanged(false)
+        }
     }
 
     private var primaryBackground: Color {
@@ -2174,6 +2250,7 @@ private struct FooterIconSurface: View {
             .frame(width: 32, height: 28)
             .contentShape(Rectangle())
             .onHover { hover.hovering = $0 }
+            .onDisappear { hover.hovering = false }
             .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: lit)
     }
 }
@@ -2208,6 +2285,7 @@ private struct FooterButton: View {
             HStack(spacing: 4) {
                 Image(systemName: symbol)
                     .font(IconSize.inline)
+                    .accessibilityHidden(true)
                 if let title {
                     Text(title)
                         .font(TypeRamp.caption)
@@ -2228,6 +2306,7 @@ private struct FooterButton: View {
         .focusEffectDisabled()
         .disabled(disabled)
         .onHover { hover.hovering = $0 }
+        .onDisappear { hover.hovering = false }
         .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: hover.hovering || isActive)
         .accessibilityLabel(label)
         .help(label)
@@ -2250,7 +2329,8 @@ struct SensorCell: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let band = scale.flatMap { s in reading.map { s.band(for: $0) } }
+        let validReading = reading.flatMap { $0.isFinite ? $0 : nil }
+        let band = scale.flatMap { s in validReading.map { s.band(for: $0) } }
         let elevatedBand: (name: String, color: Color)? = {
             guard let band else { return nil }
             switch band.tone {
@@ -2258,6 +2338,17 @@ struct SensorCell: View {
             case .mid: return (band.name, Theme.mutedText(scheme))
             case .low: return nil
             }
+        }()
+        let spokenLabel: String = {
+            var parts = [label]
+            if let value {
+                parts.append(detail.map { "\(value) \($0)" } ?? value)
+            } else {
+                parts.append("Unavailable")
+            }
+            if let elevatedBand { parts.append(elevatedBand.name) }
+            if charging { parts.append("Charging") }
+            return parts.joined(separator: ", ")
         }()
         let backgroundFill: Color = {
             if isPressed { return Theme.pressFill(scheme) }
@@ -2283,6 +2374,7 @@ struct SensorCell: View {
                     Image(systemName: "info.circle")
                         .font(IconSize.micro)
                         .foregroundStyle(Theme.mutedText(scheme).opacity(isActive ? 0.85 : 0.55))
+                        .accessibilityHidden(true)
                 }
             }
             HStack(alignment: .lastTextBaseline, spacing: 4) {
@@ -2314,7 +2406,7 @@ struct SensorCell: View {
                     Image(systemName: "bolt.fill")
                         .font(IconSize.micro)
                         .foregroundStyle(Theme.mutedText(scheme))
-                        .accessibilityLabel("Charging")
+                        .accessibilityHidden(true)
                 }
             }
             .lineLimit(1)
@@ -2329,6 +2421,9 @@ struct SensorCell: View {
         .background(backgroundFill, in: Rectangle())
         .contentShape(Rectangle())
         .onHover { hover.hovering = $0 }
+        .onDisappear { hover.hovering = false }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(spokenLabel)
     }
 }
 
@@ -2358,6 +2453,7 @@ private struct AgentAdvisorPopover: View {
                     .font(TypeRamp.popoverTitle)
                     .tracking(TypeRamp.popoverTitleTracking)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 6)
                 Text(isThrottled ? "E-cores" : report.kind.rawValue)
                     .font(TypeRamp.caption.weight(.medium))
@@ -2380,6 +2476,7 @@ private struct AgentAdvisorPopover: View {
                             .font(TypeRamp.readoutSmall)
                             .foregroundStyle(.primary)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 8)
@@ -2388,6 +2485,7 @@ private struct AgentAdvisorPopover: View {
                         Theme.popoverWell(scheme),
                         in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                     )
+                    .accessibilityElement(children: .combine)
                 }
             }
 
@@ -2407,6 +2505,7 @@ private struct AgentAdvisorPopover: View {
             Rectangle()
                 .fill(Theme.divider(scheme))
                 .frame(height: Theme.hairline(displayScale))
+                .accessibilityHidden(true)
 
             HStack(spacing: 8) {
                 if canThrottle {
@@ -2414,6 +2513,7 @@ private struct AgentAdvisorPopover: View {
                         HStack(spacing: 5) {
                             Image(systemName: isThrottled ? "bolt.fill" : "leaf.fill")
                                 .font(IconSize.micro)
+                                .accessibilityHidden(true)
                             Text(isThrottled ? "Restore speed" : "Shift to E-cores")
                                 .font(TypeRamp.caption.weight(.medium))
                                 .lineLimit(1)
@@ -2445,6 +2545,7 @@ private struct AgentAdvisorPopover: View {
                     HStack(spacing: 5) {
                         Image(systemName: "doc.on.doc")
                             .font(IconSize.micro)
+                            .accessibilityHidden(true)
                         Text("Copy config")
                             .font(TypeRamp.caption.weight(.medium))
                             .lineLimit(1)
@@ -2482,6 +2583,7 @@ private struct AgentAdvisorPopover: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
+        .accessibilityElement(children: .combine)
     }
 
     private func shortenedWorkers(_ names: [String], agentName: String) -> [String] {
@@ -2523,6 +2625,7 @@ private struct WorkloadInspectorPopover: View {
                     .font(TypeRamp.popoverTitle)
                     .tracking(TypeRamp.popoverTitleTracking)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 6)
                 if isThrottled {
                     Text("E-cores")
@@ -2547,6 +2650,7 @@ private struct WorkloadInspectorPopover: View {
                             .font(TypeRamp.readoutSmall)
                             .foregroundStyle(.primary)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 8)
@@ -2555,6 +2659,7 @@ private struct WorkloadInspectorPopover: View {
                         Theme.popoverWell(scheme),
                         in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                     )
+                    .accessibilityElement(children: .combine)
                 }
             }
 
@@ -2578,6 +2683,7 @@ private struct WorkloadInspectorPopover: View {
                                 .foregroundStyle(.primary)
                         }
                         .lineLimit(1)
+                        .accessibilityElement(children: .combine)
                     }
                 }
             }
@@ -2587,13 +2693,14 @@ private struct WorkloadInspectorPopover: View {
                     Text(tip)
                         .font(TypeRamp.caption.weight(.medium))
                         .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
                     if let secondary = report.secondaryTip {
                         Text(secondary)
                             .font(TypeRamp.caption)
                             .foregroundStyle(Theme.mutedText(scheme))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .lineLimit(2)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 7)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2607,6 +2714,7 @@ private struct WorkloadInspectorPopover: View {
                 Rectangle()
                     .fill(Theme.divider(scheme))
                     .frame(height: Theme.hairline(displayScale))
+                    .accessibilityHidden(true)
 
                 HStack(spacing: 8) {
                     if canThrottle {
@@ -2614,6 +2722,7 @@ private struct WorkloadInspectorPopover: View {
                             HStack(spacing: 5) {
                                 Image(systemName: isThrottled ? "bolt.fill" : "leaf.fill")
                                     .font(IconSize.micro)
+                                    .accessibilityHidden(true)
                                 Text(isThrottled ? "Restore speed" : "Shift to E-cores")
                                     .font(TypeRamp.caption.weight(.medium))
                                     .lineLimit(1)
@@ -2646,6 +2755,7 @@ private struct WorkloadInspectorPopover: View {
                             HStack(spacing: 4) {
                                 Image(systemName: "doc.on.doc")
                                     .font(IconSize.micro)
+                                    .accessibilityHidden(true)
                                 Text("Copy PID \(String(hotPID))")
                                     .font(TypeRamp.caption.weight(.medium))
                                     .lineLimit(1)
@@ -2678,6 +2788,7 @@ private struct WorkloadInspectorPopover: View {
                 layout {
                     Text("\(sub.role.rawValue) (\(sub.processCount))")
                         .font(TypeRamp.caption.weight(.medium))
+                        .monospacedDigit()
                         .foregroundStyle(.primary)
                     if wide { Spacer(minLength: 0) }
                     Text(subsystemStatText(sub))
@@ -2685,14 +2796,19 @@ private struct WorkloadInspectorPopover: View {
                         .foregroundStyle(Theme.mutedText(scheme))
                 }
                 .lineLimit(1)
+                .accessibilityElement(children: .combine)
             }
         }
     }
 
     private func subsystemStatText(_ sub: WorkloadSubsystem) -> String {
         var parts: [String] = []
-        if sub.gpuPercent >= 1.0 { parts.append("\(Int(sub.gpuPercent.rounded()))% GPU") }
-        if sub.cpu >= 0.5 { parts.append("\(Int(sub.cpu.rounded()))% CPU") }
+        if sub.gpuPercent.isFinite && sub.gpuPercent >= 1.0 {
+            parts.append("\(Int(min(9999, sub.gpuPercent).rounded()))% GPU")
+        }
+        if sub.cpu.isFinite && sub.cpu >= 0.5 {
+            parts.append("\(Int(min(99_999, sub.cpu).rounded()))% CPU")
+        }
         if sub.memoryMB >= 1024 {
             parts.append(String(format: "%.1f GB", Double(sub.memoryMB) / 1024.0))
         } else if sub.memoryMB > 0 {
@@ -2713,6 +2829,7 @@ private final class StaleAgeBox: ObservableObject {
 private struct StaleBadge: View {
     let sampleDate: Date
     @StateObject private var box = StaleAgeBox()
+    @EnvironmentObject private var popovers: PopoverCoordinator
     @Environment(\.colorScheme) private var scheme
 
     private static let staleAfter: TimeInterval = 15
@@ -2722,9 +2839,18 @@ private struct StaleBadge: View {
         HStack(spacing: 0) {
             Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
             if let age = box.age {
-                StatusChip(text: "\(age)s old", systemImage: "clock", hue: .amber)
-                    .accessibilityLabel("Reading is \(age) seconds old")
-                    .explainer(Explain.freshness(age: age, sampleDate: sampleDate), id: .freshness, pressedScale: 0.97)
+                StatusChip(
+                    text: "\(age)s old",
+                    systemImage: "clock",
+                    hue: .amber,
+                    isActive: popovers.isPresented(.freshness)
+                )
+                .help("Reading is \(age)s old. Click for details.")
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Reading is \(age) seconds old")
+                .explainer("Stale reading", id: .freshness, pressedScale: 0.97) {
+                    Explain.freshness(age: age, sampleDate: sampleDate)
+                }
             }
         }
         .task(id: sampleDate) {

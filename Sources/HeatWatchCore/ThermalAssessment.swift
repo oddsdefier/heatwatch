@@ -19,8 +19,7 @@ public enum HeatStatus: String, CaseIterable, Equatable, Sendable {
         case .normal: break
         case .unknown: return .unavailable
         }
-        guard let cpuTemperature, cpuTemperature.isFinite,
-              cpuTemperature >= 10, cpuTemperature < 150 else { return .unavailable }
+        guard let cpuTemperature = ThermalAssessment.validTemperature(cpuTemperature) else { return .unavailable }
         if cpuTemperature < warmThreshold { return .ok }
         if cpuTemperature < hotThreshold { return .warm }
         return .hot
@@ -139,32 +138,43 @@ public struct HeatScale: Equatable, Sendable {
     }
 
     public func band(for value: Double) -> Band {
-        bands.first { value < $0.upper } ?? bands[bands.count - 1]
+        guard !bands.isEmpty else {
+            return Band(name: "Unavailable", lower: minimum, upper: maximum, scenario: "", tone: .low)
+        }
+        guard value.isFinite else { return bands[0] }
+        return bands.first { value < $0.upper } ?? bands[bands.count - 1]
     }
 
     public func fraction(_ value: Double) -> Double {
-        min(1, max(0, (value - minimum) / max(1, maximum - minimum)))
+        guard value.isFinite else { return 0 }
+        let span = maximum - minimum
+        guard span.isFinite && span > 0 else { return 0 }
+        return min(1, max(0, (value - minimum) / max(1, span)))
     }
 
     public func formatValue(_ value: Double, temperatureUnit: TemperatureUnit = .celsius) -> String {
         if isTemperature {
             return temperatureUnit.format(value, decimals: 0, includeUnit: true)
         }
-        return "\(Int(value.rounded()))\(unit)"
+        guard let intValue = ThermalAssessment.safeInt(value) else { return "—\(unit)" }
+        return "\(intValue)\(unit)"
     }
 
     public func rangeText(_ band: Band, temperatureUnit: TemperatureUnit = .celsius) -> String {
+        let safeInt = { (value: Double) -> String in
+            ThermalAssessment.safeInt(value).map(String.init) ?? "—"
+        }
         let format = { (value: Double) -> String in
             if self.isTemperature {
-                return "\(Int(temperatureUnit.convert(value).rounded())) \(temperatureUnit.label)"
+                return "\(safeInt(temperatureUnit.convert(value))) \(temperatureUnit.label)"
             }
-            return "\(Int(value))\(self.unit)"
+            return "\(safeInt(value))\(self.unit)"
         }
         let plain = { (value: Double) -> String in
             if self.isTemperature {
-                return "\(Int(temperatureUnit.convert(value).rounded()))"
+                return safeInt(temperatureUnit.convert(value))
             }
-            return "\(Int(value))"
+            return safeInt(value)
         }
         if band.id == bands.first?.id { return "below \(format(band.upper))" }
         if band.id == bands.last?.id { return "above \(format(band.lower))" }
@@ -193,12 +203,14 @@ public struct HeatScale: Equatable, Sendable {
     ])
 
     public static func fan(minimum: Double?, maximum: Double?) -> HeatScale {
-        let top = max(3500, ((maximum ?? 6500) / 100).rounded(.up) * 100)
-        let base = min(top * 0.5, max(0, minimum ?? 2200))
+        let validMax = maximum.flatMap { $0.isFinite && $0 >= 1000 && $0 <= 20_000 ? $0 : nil }
+        let validMin = minimum.flatMap { $0.isFinite && $0 >= 0 && $0 <= 20_000 ? $0 : nil }
+        let top = max(3500, ((validMax ?? 6500) / 100).rounded(.up) * 100)
+        let base = min(top * 0.5, max(0, validMin ?? 2200))
         let quietStop = max(1200, ((base + (top - base) * 0.28) / 100).rounded() * 100)
         let activeStop = max(quietStop + 800, ((base + (top - base) * 0.68) / 100).rounded() * 100)
         return HeatScale(0, max(top, activeStop + 500), unit: " rpm",
-                         source: maximum != nil ? "Range from the fan sensors." : "Typical Mac range.", [
+                         source: validMax != nil ? "Range from the fan sensors." : "Typical Mac range.", [
             ("Quiet", quietStop, "Idle, light work", .low),
             ("Active", activeStop, "Sustained load", .mid),
             ("High", max(top, activeStop + 500), "Heavy cooling", .high)
@@ -284,6 +296,12 @@ public enum ThermalAssessment {
         HeatStatus.evaluate(cpuTemperature: snapshot.cpuTemperature, thermalState: snapshot.thermalState)
     }
 
+    /// Returns `value` when it lies in the plausible sensor range (10 to 150 °C); otherwise `nil`.
+    public static func validTemperature(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value >= 10, value < 150 else { return nil }
+        return value
+    }
+
     /// Safe worker count for job flags. The minimum is 1, because job flags reject 0.
     /// The budget can still advise 0 workers when it says stop.
     public static func sustainedWorkers(for snapshot: Snapshot) -> Int {
@@ -301,12 +319,15 @@ public enum ThermalAssessment {
             if factor <= 0 { return 0 }
             return max(1, Int((Double(cores) * factor).rounded(.down)))
         }
-        let tempText = snapshot.cpuTemperature.map { String(format: "%.1f°C", $0) } ?? "unavailable"
-        let slope = snapshot.cpuTrendPerMinute
+        let validTemp = validTemperature(snapshot.cpuTemperature)
+        let tempText = validTemp.map { String(format: "%.1f°C", $0) } ?? "unavailable"
+        let slope = snapshot.cpuTrendPerMinute.flatMap { $0.isFinite ? $0 : nil }
         let slopeNote = slope.flatMap { abs($0) >= 0.8 ? String(format: " (%+.1f°C/min)", $0) : nil } ?? ""
-        let hotBatteryCharging = (snapshot.charging == true) && ((snapshot.batteryTemperature ?? 0) >= 42)
+        let validBatt = validTemperature(snapshot.batteryTemperature)
+        let hotBatteryCharging = (snapshot.charging == true) && ((validBatt ?? 0) >= 42)
         let highFan: Bool = {
-            guard let rpm = snapshot.fanRPM, let maxRPM = snapshot.fanMaximum, maxRPM > 0 else { return false }
+            guard let rpm = snapshot.fanRPM, rpm.isFinite, rpm >= 0,
+                  let maxRPM = snapshot.fanMaximum, maxRPM.isFinite, maxRPM > 0 else { return false }
             return rpm / maxRPM >= 0.90
         }()
 
@@ -339,7 +360,7 @@ public enum ThermalAssessment {
                 reason: "CPU temperature or heat pressure is unavailable. Proceed conservatively."
             )
         case .hot:
-            if (snapshot.cpuTemperature ?? 0) >= 92 || (slope ?? 0) >= 2.0
+            if (validTemp ?? 0) >= 92 || (slope ?? 0) >= 2.0
                 || hotBatteryCharging || snapshot.memoryPressure == .critical {
                 var detail = "CPU \(tempText)\(slopeNote)"
                 if hotBatteryCharging { detail += ", hot battery while charging" }
@@ -362,13 +383,12 @@ public enum ThermalAssessment {
                 reason: "CPU \(tempText)\(slopeNote) is hot. Cut parallel workers in half."
             )
         case .warm:
-            if (slope ?? 0) >= 4.0 || hotBatteryCharging || highFan
-                || snapshot.memoryPressure == .warning || snapshot.memoryPressure == .critical {
+            if (slope ?? 0) >= 4.0 || hotBatteryCharging || highFan || snapshot.memoryPressure.isElevated {
                 var reasons: [String] = ["CPU \(tempText)\(slopeNote)"]
                 if (slope ?? 0) >= 4.0 { reasons.append("rising fast") }
                 if hotBatteryCharging { reasons.append("battery warm while charging") }
                 if highFan { reasons.append("fan near max") }
-                if snapshot.memoryPressure == .warning || snapshot.memoryPressure == .critical {
+                if snapshot.memoryPressure.isElevated {
                     reasons.append("memory pressure \(snapshot.memoryPressure.rawValue.lowercased())")
                 }
                 return ThermalBudget(
@@ -416,7 +436,8 @@ public enum ThermalAssessment {
         allowReduced: Bool = true
     ) -> GateResult {
         let evaluatedBudget = budget(for: snapshot)
-        let roundedCPU = snapshot.cpuTemperature.map { ($0 * 10).rounded() / 10 }
+        let validCPU = validTemperature(snapshot.cpuTemperature)
+        let roundedCPU = validCPU.map { ($0 * 10).rounded() / 10 }
         if evaluatedBudget.level == .stop || evaluatedBudget.level == .cooldown {
             return GateResult(
                 allowed: false,
@@ -427,15 +448,25 @@ public enum ThermalAssessment {
                 reason: evaluatedBudget.reason
             )
         }
-        if let ceiling = maxTempC, ceiling.isFinite {
-            guard let cpu = snapshot.cpuTemperature else {
+        if let ceiling = maxTempC {
+            guard ceiling.isFinite && ceiling > 0 else {
+                return GateResult(
+                    allowed: false,
+                    waitSuggestedSeconds: 15,
+                    budget: evaluatedBudget,
+                    cpuTemperature: roundedCPU,
+                    thermalState: snapshot.thermalState,
+                    reason: "Invalid max-temp ceiling."
+                )
+            }
+            guard let cpu = validCPU else {
                 return GateResult(
                     allowed: false,
                     waitSuggestedSeconds: 15,
                     budget: evaluatedBudget,
                     cpuTemperature: nil,
                     thermalState: snapshot.thermalState,
-                    reason: "CPU temperature is unavailable; cannot verify max-temp \(Int(ceiling.rounded()))°C."
+                    reason: String(format: "CPU temperature is unavailable; cannot verify max-temp %.0f°C.", ceiling)
                 )
             }
             if cpu > ceiling {
@@ -471,14 +502,23 @@ public enum ThermalAssessment {
 
     /// Computes linear temperature slope in °C per minute over the recent 60s window.
     public static func trendSlopePerMinute(history: [HistoryPoint], windowSeconds: Double = 60) -> Double? {
-        guard let latest = history.last else { return nil }
-        let cutoff = latest.date.addingTimeInterval(-windowSeconds)
-        let points: [(Double, Double)] = history.compactMap { point in
-            guard point.date >= cutoff, let cpu = point.cpu, cpu.isFinite else { return nil }
-            return (point.date.timeIntervalSince(cutoff), cpu)
+        guard windowSeconds.isFinite && windowSeconds > 0,
+              let latestDate = history.map(\.date).max() else { return nil }
+        let cutoff = latestDate.addingTimeInterval(-windowSeconds)
+        var points: [(Double, Double)] = []
+        points.reserveCapacity(history.count)
+        var minX = Double.infinity
+        var maxX = -Double.infinity
+        for point in history {
+            guard point.date >= cutoff, point.date <= latestDate,
+                  let cpu = point.cpu, cpu.isFinite else { continue }
+            let x = point.date.timeIntervalSince(cutoff)
+            points.append((x, cpu))
+            if x < minX { minX = x }
+            if x > maxX { maxX = x }
         }
         guard points.count >= 3 else { return nil }
-        let span = points.last!.0 - points.first!.0
+        let span = maxX - minX
         guard span >= 15 else { return nil }
         let n = Double(points.count)
         let meanX = points.reduce(0) { $0 + $1.0 } / n
@@ -493,7 +533,8 @@ public enum ThermalAssessment {
         guard denominator > 0 else { return nil }
         let perMinute = (numerator / denominator) * 60.0
         guard perMinute.isFinite else { return nil }
-        return (perMinute * 10).rounded() / 10
+        let rounded = (perMinute * 10).rounded() / 10
+        return rounded == 0 ? 0 : rounded
     }
 
     /// Single source of truth for selecting tree-attributed contributors when available.
@@ -522,6 +563,18 @@ public enum ThermalAssessment {
         return .low
     }
 
+    internal static func safeInt(_ value: Double, rounded: Bool = true) -> Int? {
+        guard value.isFinite else { return nil }
+        let v = rounded ? value.rounded() : value
+        guard v >= Double(Int.min) && v < Double(Int.max) else { return nil }
+        return Int(v == 0 ? 0.0 : v)
+    }
+
+    private static func clampedFraction(_ value: Double, scale: Double) -> Double {
+        guard value.isFinite, scale.isFinite, scale > 0 else { return 0 }
+        return min(1, max(0, value / scale))
+    }
+
     /// Projects active apps or trees into fixed display rows with macOS system rollup.
     public static func projectContributors(
         from observation: SampleObservation,
@@ -529,22 +582,29 @@ public enum ThermalAssessment {
         normalizeByChip: Bool,
         limit: Int = 5
     ) -> ProjectedContributors {
+        guard limit > 0 else { return ProjectedContributors(rows: [], scale: 100) }
         let snapshot = observation.snapshot
         let controls = observation.controls
         let source = treeMode ? preferredContributors(in: snapshot) : snapshot.contributors
-        let userItems = source.filter { !controls.contributorControl(for: $0.id, treeMode: treeMode).isSystem }
-        let systemItems = source.filter { controls.contributorControl(for: $0.id, treeMode: treeMode).isSystem }
+        var userItems: [(Contributor, ContributorControl)] = []
+        var systemItems: [Contributor] = []
+        userItems.reserveCapacity(source.count)
+        for item in source {
+            let ctrl = controls.contributorControl(for: item.id, treeMode: treeMode)
+            if ctrl.isSystem {
+                systemItems.append(item)
+            } else {
+                userItems.append((item, ctrl))
+            }
+        }
 
         var combined: [(Contributor, ContributorControl, Bool, String?)] = userItems
             .prefix(max(0, limit - (systemItems.isEmpty ? 0 : 1)))
-            .map { item in
-                let ctrl = controls.contributorControl(for: item.id, treeMode: treeMode)
-                return (item, ctrl, false, nil)
-            }
+            .map { item, ctrl in (item, ctrl, false, nil) }
 
         if !systemItems.isEmpty {
-            let totalNow = systemItems.reduce(0) { $0 + $1.cpu }
-            let totalAvg = systemItems.reduce(0) { $0 + $1.averageCPU }
+            let totalNow = systemItems.reduce(0) { $0 + ($1.cpu.isFinite ? max(0, $1.cpu) : 0) }
+            let totalAvg = systemItems.reduce(0) { $0 + ($1.averageCPU.isFinite ? max(0, $1.averageCPU) : 0) }
             let totalProcs = systemItems.reduce(0) { $0 + $1.processCount }
             let totalMem = systemItems.reduce(0) { $0 + $1.memoryMB }
             let topNames = systemItems.prefix(3).map(\.name).joined(separator: ", ")
@@ -561,11 +621,17 @@ public enum ThermalAssessment {
             let summaryControl = ContributorControl(isSystem: true)
             combined.append((summary, summaryControl, true, summaryTooltip))
             combined.sort {
-                $0.0.averageCPU == $1.0.averageCPU ? $0.0.cpu > $1.0.cpu : $0.0.averageCPU > $1.0.averageCPU
+                if $0.0.averageCPU != $1.0.averageCPU { return $0.0.averageCPU > $1.0.averageCPU }
+                if $0.0.cpu != $1.0.cpu { return $0.0.cpu > $1.0.cpu }
+                return $0.0.name < $1.0.name
             }
         }
 
-        let rawScale = max(100, combined.map { $0.0.effectiveCPU }.max() ?? 0)
+        let maxEffective = combined.reduce(0.0) { best, entry in
+            let v = entry.0.effectiveCPU
+            return v.isFinite ? max(best, v) : best
+        }
+        let rawScale = max(100, maxEffective)
         let cores = snapshot.cpuCores
         let rows = combined.map { item, ctrl, isSummary, customTooltip -> ProjectedContributorRow in
             let subtitle: String?
@@ -576,26 +642,32 @@ public enum ThermalAssessment {
             } else {
                 if ctrl.isStopped { subtitle = "paused" }
                 else if ctrl.isOrphaned { subtitle = "detached" }
-                else if item.gpuPercent >= 10 {
-                    subtitle = "\(Int(item.gpuPercent.rounded()))% GPU"
-                } else if item.burnSeconds >= 120 {
-                    subtitle = "\(max(1, Int((item.burnSeconds / 60).rounded())))m hot"
+                else if item.gpuPercent >= 10, let pct = safeInt(item.gpuPercent) {
+                    subtitle = "\(pct)% GPU"
+                } else if item.burnSeconds >= 120, let mins = safeInt(item.burnSeconds / 60) {
+                    subtitle = "\(max(1, mins))m hot"
                 } else {
                     subtitle = nil
                 }
                 var parts = [
                     String(format: "Now %.1f%% · %.0fs avg %.1f%%", item.cpu, snapshot.evidenceSeconds, item.averageCPU)
                 ]
-                if item.gpuPercent >= 1.0 {
+                if item.gpuPercent.isFinite && item.gpuPercent >= 1.0 {
                     parts.append(String(format: "%.0f%% GPU (Metal)", item.gpuPercent))
                 }
                 if cores > 0 {
                     parts.append(String(format: "%.1f%% of %d-core chip", item.averageCPU / Double(cores), cores))
                 }
                 if item.memoryMB > 0 { parts.append("\(item.memoryMB) MB RAM") }
-                if item.wakeupsPerSec >= 100 { parts.append("\(Int(item.wakeupsPerSec.rounded())) wakeups/s") }
-                if item.diskMBPerSec >= 1.0 { parts.append(String(format: "%.1f MB/s disk", item.diskMBPerSec)) }
-                if item.burnSeconds >= 30 { parts.append("sustained \(Int(item.burnSeconds))s") }
+                if item.wakeupsPerSec >= 100, let wkups = safeInt(item.wakeupsPerSec) {
+                    parts.append("\(wkups) wakeups/s")
+                }
+                if item.diskMBPerSec.isFinite && item.diskMBPerSec >= 1.0 {
+                    parts.append(String(format: "%.1f MB/s disk", item.diskMBPerSec))
+                }
+                if item.burnSeconds >= 30, let secs = safeInt(item.burnSeconds, rounded: false) {
+                    parts.append("sustained \(secs)s")
+                }
                 parts.append(item.processCount == 0 ? "recently exited"
                              : (item.processCount == 1 ? "1 process" : "\(item.processCount) processes"))
                 tooltip = parts.joined(separator: " · ")
@@ -611,7 +683,7 @@ public enum ThermalAssessment {
                 subtitle: subtitle,
                 tooltip: tooltip,
                 displayedCPU: normalizedCPU(item.averageCPU, cores: cores, normalize: normalizeByChip),
-                barFraction: item.averageCPU / rawScale,
+                barFraction: clampedFraction(item.averageCPU, scale: rawScale),
                 severity: sev,
                 isEmphasized: emphasized,
                 isDimmed: isDimmed
@@ -629,8 +701,12 @@ public enum ThermalAssessment {
     ) -> ProjectedAgents {
         let snapshot = observation.snapshot
         let controls = observation.controls
-        let shown = Array(snapshot.agents.prefix(limit))
-        let rawScale = max(100, shown.map { $0.effectiveCPU }.max() ?? 0)
+        let shown = snapshot.agents.prefix(max(0, limit))
+        let maxEffective = shown.reduce(0.0) { best, agent in
+            let v = agent.effectiveCPU
+            return v.isFinite ? max(best, v) : best
+        }
+        let rawScale = max(100, maxEffective)
         let cores = snapshot.cpuCores
 
         let rows: [ProjectedAgentRow] = shown.map { agent in
@@ -640,8 +716,8 @@ public enum ThermalAssessment {
                 if ctrl.isStopped { return "paused" }
                 if isThrottled { return "E-cores" }
                 if agent.isOrphaned { return "detached" }
-                if agent.burnSeconds >= 120 {
-                    return "\(max(1, Int((agent.burnSeconds / 60).rounded())))m hot"
+                if agent.burnSeconds >= 120, let mins = safeInt(agent.burnSeconds / 60) {
+                    return "\(max(1, mins))m hot"
                 }
                 if agent.processCount > 1 {
                     return "\(agent.kind.shortLabel) · \(agent.processCount) procs"
@@ -657,8 +733,12 @@ public enum ThermalAssessment {
                 parts.append(String(format: "%.1f%% of %d-core chip", agent.averageCPU / Double(cores), cores))
             }
             if agent.memoryMB > 0 { parts.append("\(agent.memoryMB) MB RAM") }
-            if agent.diskMBPerSec >= 1.0 { parts.append(String(format: "%.1f MB/s disk", agent.diskMBPerSec)) }
-            if agent.burnSeconds >= 30 { parts.append("sustained \(Int(agent.burnSeconds))s") }
+            if agent.diskMBPerSec.isFinite && agent.diskMBPerSec >= 1.0 {
+                parts.append(String(format: "%.1f MB/s disk", agent.diskMBPerSec))
+            }
+            if agent.burnSeconds >= 30, let secs = safeInt(agent.burnSeconds, rounded: false) {
+                parts.append("sustained \(secs)s")
+            }
             parts.append(agent.processCount == 1 ? "1 process" : "\(agent.processCount) processes")
             if !agent.workerNames.isEmpty {
                 parts.append("workers: \(agent.workerNames.joined(separator: ", "))")
@@ -678,7 +758,7 @@ public enum ThermalAssessment {
                 subtitle: subtitle,
                 tooltip: parts.joined(separator: " · "),
                 displayedCPU: normalizedCPU(agent.averageOrLiveCPU, cores: cores, normalize: normalizeByChip),
-                barFraction: agent.averageOrLiveCPU / rawScale,
+                barFraction: clampedFraction(agent.averageOrLiveCPU, scale: rawScale),
                 severity: sev,
                 isThrottled: isThrottled,
                 isEmphasized: emphasized,
@@ -686,7 +766,10 @@ public enum ThermalAssessment {
             )
         }
 
-        let totalCPU = snapshot.agents.reduce(0) { $0 + $1.averageOrLiveCPU }
+        let totalCPU = snapshot.agents.reduce(0.0) { sum, agent in
+            let v = agent.averageOrLiveCPU
+            return v.isFinite && v > 0 ? sum + v : sum
+        }
         let totalMem = snapshot.agents.reduce(0) { $0 + $1.memoryMB }
         return ProjectedAgents(rows: rows, scale: rawScale, totalCPU: totalCPU, totalMemoryMB: totalMem)
     }
@@ -698,8 +781,11 @@ public enum ThermalAssessment {
         limit: Int = 5
     ) -> [ProjectedProcessRow] {
         let snapshot = observation.snapshot
-        let shown = snapshot.processes.prefix(limit)
-        let rawScale = max(100, shown.map(\.cpu).max() ?? 0)
+        let shown = snapshot.processes.prefix(max(0, limit))
+        let maxCPU = shown.reduce(0.0) { best, proc in
+            proc.cpu.isFinite ? max(best, proc.cpu) : best
+        }
+        let rawScale = max(100, maxCPU)
 
         return shown.map { process in
             let owner = observation.controls.contributorControl(for: process.app, treeMode: false)
@@ -710,7 +796,7 @@ public enum ThermalAssessment {
                 executablePath: own.executablePath,
                 isOwnUser: own.isOwnUser,
                 isStopped: own.isStopped,
-                isSystem: own.isSystem || owner.isSystem || process.pid == 0
+                isSystem: own.isSystem || owner.isSystem || process.pid <= 1
             )
             let subtitle: String? = {
                 if control.isStopped { return "paused" }
@@ -720,11 +806,19 @@ public enum ThermalAssessment {
             }()
 
             var parts = ["PID \(process.pid)", process.treeApp ?? process.app, String(format: "CPU %.1f%%", process.cpu)]
-            if process.gpuPercent >= 1.0 { parts.append(String(format: "GPU %.0f%%", process.gpuPercent)) }
+            if process.gpuPercent.isFinite && process.gpuPercent >= 1.0 {
+                parts.append(String(format: "GPU %.0f%%", process.gpuPercent))
+            }
             if process.memoryMB > 0 { parts.append("\(process.memoryMB) MB RAM") }
-            if process.wakeupsPerSec >= 100 { parts.append("\(Int(process.wakeupsPerSec.rounded())) wakeups/s") }
-            if process.diskMBPerSec >= 1.0 { parts.append(String(format: "%.1f MB/s disk", process.diskMBPerSec)) }
-            if process.burnSeconds >= 30 { parts.append("sustained \(Int(process.burnSeconds))s") }
+            if process.wakeupsPerSec >= 100, let wkups = safeInt(process.wakeupsPerSec) {
+                parts.append("\(wkups) wakeups/s")
+            }
+            if process.diskMBPerSec.isFinite && process.diskMBPerSec >= 1.0 {
+                parts.append(String(format: "%.1f MB/s disk", process.diskMBPerSec))
+            }
+            if process.burnSeconds >= 30, let secs = safeInt(process.burnSeconds, rounded: false) {
+                parts.append("sustained \(secs)s")
+            }
             if process.isOrphaned { parts.append("detached from parent") }
             if control.isStopped { parts.append("paused") }
 
@@ -736,7 +830,7 @@ public enum ThermalAssessment {
                 subtitle: subtitle,
                 tooltip: parts.joined(separator: " · "),
                 displayedCPU: normalizedCPU(process.cpu, cores: snapshot.cpuCores, normalize: normalizeByChip),
-                barFraction: process.cpu / rawScale,
+                barFraction: clampedFraction(process.cpu, scale: rawScale),
                 severity: severity(rawCPU: process.cpu, isSystem: control.isSystem, isOrphaned: process.isOrphaned),
                 isEmphasized: !control.isStopped
                     && ((process.cpu >= notableCPU && !control.isSystem) || process.isOrphaned),

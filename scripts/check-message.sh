@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 file=${1:?usage: check-message.sh FILE}
+[ -r "$file" ] || { printf 'Cannot read message file: %s\n' "$file" >&2; exit 2; }
 types='feat|fix|docs|style|refactor|test|chore|ci|build|perf'
 tools='aider|anthropic|chatgpt|claude|cline|codex|copilot|cursor|gemini|grok|openai|windsurf'
 
@@ -11,9 +12,9 @@ fail() {
     exit 1
 }
 
-subject=$(head -n 1 "$file")
+subject=$(head -n 1 -- "$file" | tr -d '\r')
 
-if grep -Eiq "^[^[:alnum:]]*(co-authored-by|signed-off-by|made[- ]with|claude-session)[: ].*($tools|https?://)|(generated|written|created) (by|with) .{0,3}($tools)|https?://claude\.ai/code|noreply@anthropic\.com" "$file"; then
+if grep -Eiq -e "^[^[:alnum:]]*(co-authored-by|signed-off-by|made[- ]with|claude-session)[: ].*($tools|https?://)|(generated|written|created) (by|with) .{0,3}($tools)|https?://claude\.ai/code|noreply@anthropic\.com" -- "$file"; then
     fail "remove the AI or tool credit."
 fi
 
@@ -26,6 +27,7 @@ printf '%s\n' "$subject" | LC_ALL=C grep -Eq "^($types)(\([a-z0-9-]+\))?!?: [^ ]
 if printf '%s\n' "$subject" | LC_ALL=C grep -q '[A-Z]'; then fail "the subject must be lowercase."; fi
 [ "${#subject}" -le 72 ] || fail "the subject is longer than 72 characters."
 case $subject in *.) fail "the subject must not end with a period." ;; esac
-if [ -n "$(sed -n 2p "$file")" ]; then
-    case $(sed -n 2p "$file") in "#"*) ;; *) fail "leave line 2 empty." ;; esac
+line2=$(sed -n -e 2p -- "$file" | tr -d '\r')
+if [ -n "$line2" ]; then
+    case $line2 in "#"*) ;; *) fail "leave line 2 empty." ;; esac
 fi
