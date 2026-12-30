@@ -4,11 +4,17 @@
 #   hw_apply_caps
 
 _heatwatch_bin() {
-    if command -v heatwatch >/dev/null 2>&1; then
-        command -v heatwatch
-        return 0
-    fi
-    if [ -x "$HOME/Applications/HeatWatch.app/Contents/MacOS/HeatWatch" ]; then
+    local cand
+    cand=$(command -v heatwatch 2>/dev/null || true)
+    case "$cand" in
+        /*)
+            if [ -f "$cand" ] && [ -x "$cand" ]; then
+                printf '%s\n' "$cand"
+                return 0
+            fi
+            ;;
+    esac
+    if [ -n "${HOME:-}" ] && [ -f "$HOME/Applications/HeatWatch.app/Contents/MacOS/HeatWatch" ] && [ -x "$HOME/Applications/HeatWatch.app/Contents/MacOS/HeatWatch" ]; then
         printf '%s\n' "$HOME/Applications/HeatWatch.app/Contents/MacOS/HeatWatch"
         return 0
     fi
@@ -16,11 +22,17 @@ _heatwatch_bin() {
 }
 
 hw_apply_caps() {
+    local hw_bin budget_json workers
     hw_bin=$(_heatwatch_bin) || {
         echo "heatwatch binary not found on PATH or ~/Applications/HeatWatch.app" >&2
         return 1
     }
-    workers=$("$hw_bin" budget 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); w=d.get("recommendedWorkers"); print(2 if w is None else max(1, min(w, 4)))' 2>/dev/null || echo 2)
+    budget_json=$("$hw_bin" budget 2>/dev/null) || true
+    workers=$(printf '%s' "$budget_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); w=d.get("recommendedWorkers") if isinstance(d, dict) else None; print(2 if not isinstance(w, int) or isinstance(w, bool) else max(1, min(w, 4)))' 2>/dev/null || printf '2')
+    case "$workers" in
+        1|2|3|4) ;;
+        *) workers=2 ;;
+    esac
     export MAKEFLAGS="-j${workers}"
     export CARGO_BUILD_JOBS="${workers}"
     export UV_THREADPOOL_SIZE="${workers}"
@@ -31,6 +43,7 @@ hw_apply_caps() {
 }
 
 hwrun() {
+    local hw_bin
     hw_bin=$(_heatwatch_bin) || {
         echo "heatwatch binary not found on PATH or ~/Applications/HeatWatch.app" >&2
         return 1

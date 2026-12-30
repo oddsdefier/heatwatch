@@ -2,6 +2,18 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+if [ "$#" -gt 1 ]; then
+    printf 'Usage: test.sh [--with-app|--ui-only]\n' >&2
+    exit 2
+fi
+case "${1:-}" in
+    ""|--with-app|--ui-only) ;;
+    *)
+        printf 'Usage: test.sh [--with-app|--ui-only]\n' >&2
+        exit 2
+        ;;
+esac
+
 if [ "${1:-}" = --with-app ]; then
     sh build.sh
 else
