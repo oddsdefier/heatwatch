@@ -9,7 +9,9 @@ enum MemoryFormat {
     }
 
     static func megabytes(_ value: Double) -> String {
-        value >= 1024 ? String(format: "%.1f GB", value / 1024) : String(format: "%.0f MB", value)
+        guard value.isFinite else { return "Unavailable" }
+        let mb = max(0, value)
+        return mb >= 1023.5 ? String(format: "%.1f GB", mb / 1024) : String(format: "%.0f MB", mb)
     }
 }
 
@@ -44,7 +46,8 @@ extension Explain {
             LiveMetric(label: "Swap used", value: swap, tone: nil),
             LiveMetric(label: "Compressed", value: stats.compressedBytes.map(MemoryFormat.bytes) ?? "Unavailable", tone: nil)
         ]
-        let span = history.first.map { snapshot.date.timeIntervalSince($0.date) } ?? 0
+        let rawSpan = history.first.map { snapshot.date.timeIntervalSince($0.date) } ?? 0
+        let span = rawSpan.isFinite ? min(86_400, max(0, rawSpan)) : 0
         let detail = MemoryDetail(
             stats: stats,
             trend: history.map { MemoryDetail.TrendPoint(pressure: $0.memoryPressure, swapUsedBytes: $0.swapUsedBytes) },
@@ -108,11 +111,13 @@ struct MemoryBreakdown: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(detail.trend.count >= 2 ? "Last \(detail.trendMinutes) min" : "Trend collecting…")
                 .font(TypeRamp.popoverBody.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
             HStack(spacing: 8) {
                 Text("Pressure")
                     .font(TypeRamp.caption)
                     .foregroundStyle(Theme.mutedText(scheme))
                     .frame(width: 58, alignment: .leading)
+                    .accessibilityHidden(true)
                 pressureStrip
             }
             HStack(spacing: 8) {
@@ -120,6 +125,7 @@ struct MemoryBreakdown: View {
                     .font(TypeRamp.caption)
                     .foregroundStyle(Theme.mutedText(scheme))
                     .frame(width: 58, alignment: .leading)
+                    .accessibilityHidden(true)
                 swapSparkline
             }
         }
@@ -153,6 +159,9 @@ struct MemoryBreakdown: View {
 
     private var pressureStrip: some View {
         let buckets = pressureBuckets
+        let latest = buckets.last ?? .unavailable
+        let worst = buckets.max { rank($0) < rank($1) } ?? .unavailable
+        let summary = worst == latest ? latest.rawValue : "Currently \(latest.rawValue), peak \(worst.rawValue)"
         return HStack(spacing: 0) {
             ForEach(buckets.indices, id: \.self) { index in
                 Rectangle().fill(pressureColor(buckets[index]))
@@ -161,7 +170,9 @@ struct MemoryBreakdown: View {
         .frame(height: 5)
         .clipShape(Capsule())
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel("Memory pressure trend")
+        .accessibilityValue(summary)
     }
 
     private var swapSparkline: some View {
@@ -169,40 +180,69 @@ struct MemoryBreakdown: View {
         let known = values.compactMap { $0 }
         let ceiling = max(known.max() ?? 0, detail.stats.swapTotalBytes ?? 0)
         return Group {
-            if known.count < 2 || ceiling == 0 {
-                Text(known.isEmpty ? "Unavailable" : "Collecting…")
+            if known.isEmpty {
+                Text("Unavailable")
+                    .font(TypeRamp.caption)
+                    .foregroundStyle(Theme.mutedText(scheme))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if known.count < 2 {
+                Text("Collecting…")
+                    .font(TypeRamp.caption)
+                    .foregroundStyle(Theme.mutedText(scheme))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if ceiling == 0 {
+                Text("No swap used")
                     .font(TypeRamp.caption)
                     .foregroundStyle(Theme.mutedText(scheme))
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
+                let latestSwap = known.last ?? 0
+                let peakSwap = known.max() ?? 0
+                let swapSummary = peakSwap == latestSwap
+                    ? MemoryFormat.bytes(latestSwap)
+                    : "Now \(MemoryFormat.bytes(latestSwap)), peak \(MemoryFormat.bytes(peakSwap))"
                 Canvas { context, size in
+                    guard size.width > 0, size.height > 2 else { return }
                     var path = Path()
                     var started = false
                     let step = values.count > 1 ? size.width / CGFloat(values.count - 1) : 0
                     for (index, value) in values.enumerated() {
                         // Gaps stay gaps; a missing reading never draws as zero.
                         guard let value else { started = false; continue }
+                        let ratio = min(1.0, max(0.0, Double(value) / Double(ceiling)))
                         let point = CGPoint(
                             x: CGFloat(index) * step,
-                            y: 1 + (1 - CGFloat(Double(value) / Double(ceiling))) * (size.height - 2)
+                            y: 1 + (1 - CGFloat(ratio)) * (size.height - 2)
                         )
                         if started { path.addLine(to: point) } else { path.move(to: point); started = true }
                     }
                     context.stroke(path, with: .color(Theme.sky(scheme)), lineWidth: 1.5)
                 }
                 .frame(height: 16)
+                .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Swap used trend")
+                .accessibilityValue(swapSummary)
             }
         }
     }
 
     // MARK: Ranking
 
+    private func displayName(for leader: MemoryLeader) -> String {
+        leader.isSystem ? String(leader.name.trimmingPrefix("com.apple.")) : leader.name
+    }
+
     private func leaderSpoken(_ leader: MemoryLeader) -> String {
-        var parts = [leader.name, MemoryFormat.megabytes(leader.memoryMB)]
+        var parts = [displayName(for: leader), MemoryFormat.megabytes(leader.memoryMB)]
         if leader.processCount > 1 { parts.append("\(leader.processCount) processes") }
         if leader.isSystem { parts.append("macOS") }
         return parts.joined(separator: ", ")
+    }
+
+    private func openActivityMonitor() {
+        let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.ActivityMonitor")
+            ?? URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app")
+        NSWorkspace.shared.open(url)
     }
 
     private func rankingSection(title: String, leaders: [MemoryLeader]) -> some View {
@@ -210,15 +250,17 @@ struct MemoryBreakdown: View {
             HStack {
                 Text(title)
                     .font(TypeRamp.popoverBody.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
                 if part == .summary {
                     Spacer()
                     Button {
-                        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
+                        openActivityMonitor()
                     } label: {
                         HStack(spacing: 3) {
                             Text("Activity Monitor")
                             Image(systemName: "arrow.up.right")
                                 .font(IconSize.micro)
+                                .accessibilityHidden(true)
                         }
                         .font(TypeRamp.caption)
                         .foregroundStyle(Theme.sky(scheme))
@@ -226,6 +268,7 @@ struct MemoryBreakdown: View {
                     }
                     .buttonStyle(.plain)
                     .help("Open Activity Monitor")
+                    .accessibilityLabel("Open Activity Monitor")
                 }
             }
             if leaders.isEmpty {
@@ -233,13 +276,13 @@ struct MemoryBreakdown: View {
                     .font(TypeRamp.caption)
                     .foregroundStyle(Theme.mutedText(scheme))
             } else {
-                let scaleMB = detail.stats.physicalBytes.map { Double($0) / 1_048_576 }
+                let rawScaleMB = detail.stats.physicalBytes.map { Double($0) / 1_048_576 }
                     ?? (detail.leaders.first?.memoryMB ?? 1)
+                let scaleMB = rawScaleMB.isFinite && rawScaleMB > 0 ? rawScaleMB : 1
                 ForEach(leaders) { leader in
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
-                            let name = leader.isSystem ? leader.name.trimmingPrefix("com.apple.") : leader.name[...]
-                            Text(name)
+                            Text(displayName(for: leader))
                                 .font(TypeRamp.popoverBody.weight(.medium))
                                 .foregroundStyle(leader.isSystem ? Theme.mutedText(scheme) : Color.primary)
                                 .lineLimit(1)
@@ -265,14 +308,15 @@ struct MemoryBreakdown: View {
                         }
                         GeometryReader { proxy in
                             let tint = leader.isSystem ? Theme.lowBar(scheme) : Theme.sky(scheme)
-                            let fraction = min(1, leader.memoryMB / max(scaleMB, 1))
+                            let ratio = leader.memoryMB.isFinite ? max(0, min(1, leader.memoryMB / max(scaleMB, 1))) : 0
+                            let width = proxy.size.width > 0 ? min(proxy.size.width, max(2, proxy.size.width * ratio)) : 0
                             Capsule()
                                 .fill(Theme.track(scheme))
                                 .overlay(alignment: .leading) {
                                     Capsule()
                                         .fill(LinearGradient(colors: [tint.opacity(0.72), tint],
                                                              startPoint: .leading, endPoint: .trailing))
-                                        .frame(width: max(2, proxy.size.width * fraction))
+                                        .frame(width: width)
                                 }
                         }
                         .frame(height: 4)

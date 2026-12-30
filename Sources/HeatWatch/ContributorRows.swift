@@ -41,8 +41,13 @@ private enum ContributorIconCache {
         return store
     }()
 
+    private static var vendorPathCache: [String: String?] = [:]
+
     /// A CLI has no icon of its own. Use the icon of the same vendor's installed app.
     static func vendorIcon(agentID: String) -> NSImage? {
+        if let cachedPath = vendorPathCache[agentID] {
+            return cachedPath.map(icon(forFile:))
+        }
         let bundleID: String
         switch agentID {
         case "claude-code": bundleID = "com.anthropic.claudefordesktop"
@@ -51,9 +56,13 @@ private enum ContributorIconCache {
         case "agy": bundleID = "com.google.antigravity"
         case "cursor-agent": bundleID = "com.todesktop.230313mzl4w4u92"
         case "opencode": bundleID = "ai.opencode.desktop"
-        default: return nil
+        default:
+            vendorPathCache[agentID] = .some(nil)
+            return nil
         }
-        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID).map { icon(forFile: $0.path) }
+        let path = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)?.path
+        vendorPathCache[agentID] = .some(path)
+        return path.map(icon(forFile:))
     }
 
     static func icon(forFile path: String) -> NSImage {
@@ -68,7 +77,7 @@ private enum ContributorIconCache {
 }
 
 /// Freezes displayed row ID order while hovering, arming, or running an in-row action so live
-/// 2–5s telemetry updates never swap a different app under the cursor before a click.
+/// 2 to 5 second telemetry updates never swap a different app under the cursor before a click.
 @MainActor
 final class RowOrderState: ObservableObject {
     @Published private(set) var hoveredRowID: String?
@@ -203,7 +212,7 @@ struct InlineRowHoverTracker: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: TrackingNSView, coordinator: ()) {
-        nsView.teardown()
+        nsView.teardown(clearCallbacks: true)
     }
 
     @MainActor
@@ -237,14 +246,30 @@ struct InlineRowHoverTracker: NSViewRepresentable {
             self.onOptionHeld = onOptionHeld
         }
 
-        func teardown() {
+        func teardown(clearCallbacks: Bool = false) {
             removeFlagsMonitor()
+            if let existing = trackingArea {
+                removeTrackingArea(existing)
+                trackingArea = nil
+            }
+            let optionCallback = pointerInside ? onOptionHeld : nil
+            let hoverCallback = pointerInside ? onHoverIndex : nil
             pointerInside = false
+            if clearCallbacks {
+                onHoverIndex = nil
+                onOptionHeld = nil
+            }
+            if optionCallback != nil || hoverCallback != nil {
+                DispatchQueue.main.async {
+                    optionCallback?(false)
+                    hoverCallback?(nil)
+                }
+            }
         }
 
         override func viewWillMove(toWindow newWindow: NSWindow?) {
             if newWindow == nil {
-                teardown()
+                teardown(clearCallbacks: false)
             }
             super.viewWillMove(toWindow: newWindow)
         }
@@ -368,17 +393,18 @@ private final class HoldButtonState: ObservableObject {
 
     func start(durationSeconds: Double, reduceMotion: Bool, onConfirm: @escaping () -> Void) {
         holdTask?.cancel()
+        let safeDuration = durationSeconds.isFinite ? max(0.05, min(10.0, durationSeconds)) : 1.6
         pendingConfirm = onConfirm
         isHolding = true
         committed = false
         if !reduceMotion {
-            withAnimation(.linear(duration: durationSeconds)) {
+            withAnimation(.linear(duration: safeDuration)) {
                 progress = 1.0
             }
         } else {
             progress = 1.0
         }
-        let ms = Int((durationSeconds * 1000).rounded())
+        let ms = Int((safeDuration * 1000).rounded())
         holdTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(ms))
             guard let self, !Task.isCancelled, self.isHolding else { return }
@@ -428,6 +454,7 @@ private final class HoldButtonState: ObservableObject {
         holdTask = nil
         pendingConfirm = nil
         isHolding = false
+        hovered = false
         progress = 0
         committed = false
     }
@@ -446,6 +473,9 @@ struct HoldConfirmButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var radius: CGFloat { 6 }
+    private var safeDuration: Double {
+        durationSeconds.isFinite ? max(0.05, min(10.0, durationSeconds)) : 1.6
+    }
 
     var body: some View {
         let crimson = Theme.crimson(scheme)
@@ -469,6 +499,7 @@ struct HoldConfirmButton: View {
             HStack(spacing: 3) {
                 Image(systemName: "bolt.fill")
                     .font(IconSize.micro)
+                    .accessibilityHidden(true)
                 Text(title)
                     .font(TypeRamp.caption.weight(.semibold))
                     .lineLimit(1)
@@ -499,7 +530,7 @@ struct HoldConfirmButton: View {
                                 if slopBounds.contains(value.location) {
                                     if !state.isHolding && !state.committed {
                                         state.start(
-                                            durationSeconds: durationSeconds,
+                                            durationSeconds: safeDuration,
                                             reduceMotion: reduceMotion,
                                             onConfirm: onConfirm
                                         )
@@ -523,11 +554,11 @@ struct HoldConfirmButton: View {
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
         .accessibilityLabel(accessibilityLabelText ?? title)
-        .accessibilityHint("Hold \(String(format: "%.1f", durationSeconds)) seconds to confirm, or activate with the keyboard")
+        .accessibilityHint("Hold \(String(format: "%.1f", safeDuration)) seconds to confirm, or activate with the keyboard")
         .accessibilityAction {
             state.commit(onConfirm: onConfirm)
         }
-        .help("Hold \(String(format: "%.1f", durationSeconds))s to confirm. Unsaved work is lost.")
+        .help("Hold \(String(format: "%.1f", safeDuration))s to confirm. Unsaved work is lost.")
     }
 }
 
@@ -579,6 +610,7 @@ struct InteractiveBannerRow: View {
             Image(systemName: symbol)
                 .font(IconSize.inline)
                 .foregroundStyle(iconTint)
+                .accessibilityHidden(true)
 
             Text(text)
                 .font(TypeRamp.body)
@@ -633,6 +665,7 @@ struct InteractiveBannerRow: View {
                 .onHover { dismissHover.hovering = $0 }
                 .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: dismissHover.hovering)
                 .accessibilityLabel("Dismiss notice")
+                .help("Dismiss")
             }
         }
         .padding(.horizontal, 12)
@@ -646,6 +679,11 @@ struct InteractiveBannerRow: View {
                 .onChanged { _ in onPressChanged?(true) }
                 .onEnded { _ in onPressChanged?(false) }
         )
+        .onDisappear {
+            dismissHover.hovering = false
+            onHoverChanged?(false)
+            onPressChanged?(false)
+        }
     }
 }
 
@@ -710,6 +748,7 @@ struct InteractiveUsageRow<TrailingMenu: View>: View {
             icon(dimmed: effectiveDimmed)
                 .frame(width: 20, height: 20)
                 .opacity(isActive && !(activeAction?.justCompleted ?? false) ? 0.72 : 1.0)
+                .accessibilityHidden(true)
 
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Text(name)
@@ -720,14 +759,19 @@ struct InteractiveUsageRow<TrailingMenu: View>: View {
                     .layoutPriority(1)
 
                 if let effectiveSubtitle = resolvedSubtitle {
-                    Text(effectiveSubtitle.text)
+                    let subtitleText = Text(effectiveSubtitle.text)
                         .font(TypeRamp.caption.weight(effectiveSubtitle.emphasized ? .medium : .regular))
+                        .monospacedDigit()
                         .foregroundStyle(effectiveSubtitle.color)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         // The data-loss warning keeps its full width. The name gives way.
                         .layoutPriority(isArmed ? 2 : 0)
-                        .help(armedAction.map(armedHelp) ?? "")
+                    if let armed = armedAction {
+                        subtitleText.help(armedHelp(armed))
+                    } else {
+                        subtitleText
+                    }
                 }
             }
             .opacity(isActive && !(activeAction?.justCompleted ?? false) ? 0.78 : 1.0)
@@ -749,23 +793,35 @@ struct InteractiveUsageRow<TrailingMenu: View>: View {
         )
         .contentShape(Rectangle())
 
-        if let onTap, !isArmed, !isActive {
-            Button(action: onTap) { rowContent }
-                .buttonStyle(PressButtonStyle(pressedScale: 0.99))
-                .focusable(false)
-                .focusEffectDisabled()
-                .onChange(of: hovered) { _, isNowHovered in
-                    if !isNowHovered && actionHint.label != nil {
-                        actionHint.label = nil
-                    }
-                }
-        } else {
-            rowContent
-                .onChange(of: hovered) { _, isNowHovered in
-                    if !isNowHovered && actionHint.label != nil {
-                        actionHint.label = nil
-                    }
-                }
+        Group {
+            if let onTap, !isArmed, !isActive {
+                Button(action: onTap) { rowContent }
+                    .buttonStyle(PressButtonStyle(pressedScale: 0.99))
+                    .focusable(false)
+                    .focusEffectDisabled()
+            } else {
+                rowContent
+            }
+        }
+        .onChange(of: hovered) { _, isNowHovered in
+            if !isNowHovered && actionHint.label != nil {
+                actionHint.label = nil
+            }
+        }
+        .onChange(of: isArmed) { _, armedNow in
+            if armedNow && actionHint.label != nil {
+                actionHint.label = nil
+            }
+        }
+        .onChange(of: isActive) { _, activeNow in
+            if activeNow && actionHint.label != nil {
+                actionHint.label = nil
+            }
+        }
+        .onDisappear {
+            if actionHint.label != nil {
+                actionHint.label = nil
+            }
         }
     }
 
@@ -809,7 +865,8 @@ struct InteractiveUsageRow<TrailingMenu: View>: View {
                         title: armed.kind.buttonTitle,
                         tint: Theme.coral(scheme),
                         fill: Theme.wash(.coral, scheme),
-                        border: Theme.coral(scheme).opacity(0.32)
+                        border: Theme.coral(scheme).opacity(0.32),
+                        accessibilityLabelText: "\(armed.kind.buttonTitle) \(name)"
                     ) {
                         onConfirmArmed?()
                     }
@@ -818,7 +875,8 @@ struct InteractiveUsageRow<TrailingMenu: View>: View {
                     title: "Cancel",
                     tint: Theme.mutedText(scheme),
                     fill: Theme.hoverFill(scheme),
-                    border: Theme.cardBorder(scheme)
+                    border: Theme.cardBorder(scheme),
+                    accessibilityLabelText: "Cancel \(name) action"
                 ) {
                     onCancelArmed?()
                 }
@@ -831,7 +889,8 @@ struct InteractiveUsageRow<TrailingMenu: View>: View {
 
     @ViewBuilder
     private func restingCluster(interactive: Bool) -> some View {
-        let roundedPct = Int(value.rounded())
+        let safeValue = value.isFinite ? max(0, min(99_999, value)) : 0
+        let roundedPct = Int(safeValue.rounded())
 
         if let active = activeAction {
             HStack(spacing: 6) {
@@ -840,12 +899,14 @@ struct InteractiveUsageRow<TrailingMenu: View>: View {
                         .font(IconSize.inline)
                         .foregroundStyle(Theme.emerald(scheme))
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.90)))
+                        .accessibilityHidden(true)
                 } else {
                     if active.showSpinner {
                         if reduceMotion {
                             Text("…")
                                 .font(TypeRamp.readoutSmall)
                                 .foregroundStyle(Theme.mutedText(scheme))
+                                .accessibilityLabel("Working")
                         } else {
                             ProgressView()
                                 .controlSize(.mini)
@@ -873,12 +934,15 @@ struct InteractiveUsageRow<TrailingMenu: View>: View {
                     title: "Resume",
                     tint: Theme.emerald(scheme),
                     fill: Theme.wash(.emerald, scheme),
-                    border: Theme.emerald(scheme).opacity(0.30)
+                    border: Theme.emerald(scheme).opacity(0.30),
+                    accessibilityLabelText: "Resume \(name)"
                 ) {
                     onResume()
                 }
                 Text("\(roundedPct)%")
                     .font(TypeRamp.readout)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .foregroundStyle(valueTint)
                     .frame(width: 42, alignment: .trailing)
                 trailingMenuSlot(interactive: interactive)
@@ -889,12 +953,15 @@ struct InteractiveUsageRow<TrailingMenu: View>: View {
                     title: "Resume",
                     tint: Theme.emerald(scheme),
                     fill: Theme.wash(.emerald, scheme),
-                    border: Theme.emerald(scheme).opacity(0.30)
+                    border: Theme.emerald(scheme).opacity(0.30),
+                    accessibilityLabelText: "Resume \(name)"
                 ) {
                     onResume()
                 }
                 Text("\(roundedPct)%")
                     .font(TypeRamp.readout)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .foregroundStyle(valueTint)
                     .frame(width: 42, alignment: .trailing)
                 trailingMenuSlot(interactive: interactive)
@@ -904,6 +971,8 @@ struct InteractiveUsageRow<TrailingMenu: View>: View {
             HStack(spacing: 8) {
                 Text("\(roundedPct)%")
                     .font(TypeRamp.readout)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .foregroundStyle(valueTint)
                     .frame(width: 42, alignment: .trailing)
 
@@ -923,6 +992,8 @@ struct InteractiveUsageRow<TrailingMenu: View>: View {
 
                 Text("\(roundedPct)%")
                     .font(TypeRamp.readout)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .foregroundStyle(valueTint)
                     .frame(width: 42, alignment: .trailing)
 
@@ -958,7 +1029,8 @@ struct InteractiveUsageRow<TrailingMenu: View>: View {
                     title: "Quit",
                     tint: Color.primary,
                     fill: Theme.hoverFill(scheme),
-                    border: Theme.cardBorder(scheme)
+                    border: Theme.cardBorder(scheme),
+                    accessibilityLabelText: "Quit \(name)"
                 ) {
                     onQuit()
                 }
@@ -997,7 +1069,7 @@ struct InteractiveUsageRow<TrailingMenu: View>: View {
                     }
                 }
             }
-        case .agentControls(let isThrottled, _, let optionHeld, let canControl, let onThrottleToggle, _, let onOptimize, let onForceStop):
+        case .agentControls(let isThrottled, let isPaused, let optionHeld, let canControl, let onThrottleToggle, let onResume, let onOptimize, let onForceStop):
             if optionHeld, let onForceStop {
                 HoldConfirmButton(
                     title: "Force",
@@ -1007,6 +1079,18 @@ struct InteractiveUsageRow<TrailingMenu: View>: View {
                     onForceStop()
                 }
                 .padding(.trailing, 2)
+            } else if isPaused, let onResume {
+                InlineRowPillButton(
+                    title: "Resume",
+                    tint: Theme.emerald(scheme),
+                    fill: Theme.wash(.emerald, scheme),
+                    border: Theme.emerald(scheme).opacity(0.30),
+                    accessibilityLabelText: "Resume \(name)"
+                ) {
+                    onResume()
+                }
+                .padding(.trailing, 2)
+                .help("Resume \(name)")
             } else {
                 HStack(spacing: 0) {
                     if canControl {
@@ -1093,6 +1177,7 @@ private struct InlineRowPillButton: View {
     let tint: Color
     let fill: Color
     let border: Color
+    var accessibilityLabelText: String? = nil
     let action: () -> Void
     @StateObject private var hover = RowHoverBox()
     @Environment(\.displayScale) private var displayScale
@@ -1121,7 +1206,9 @@ private struct InlineRowPillButton: View {
         .focusable(false)
         .focusEffectDisabled()
         .onHover { hover.hovering = $0 }
+        .onDisappear { hover.hovering = false }
         .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: hover.hovering)
+        .accessibilityLabel(accessibilityLabelText ?? title)
     }
 }
 
@@ -1156,6 +1243,12 @@ private struct InlineRowIconButton: View {
             hover.hovering = isHovering
             onHoverTitle(isHovering ? hoverTitle : nil)
         }
+        .onDisappear {
+            if hover.hovering {
+                hover.hovering = false
+                onHoverTitle(nil)
+            }
+        }
         .animation(reduceMotion ? Motion.reducedFade : Motion.hover, value: hover.hovering)
         .accessibilityLabel(helpText)
         .help(helpText)
@@ -1170,7 +1263,7 @@ private struct InteractiveUsageBar: View {
 
     var body: some View {
         MeterBar(
-            fraction: fraction,
+            fraction: fraction.isFinite ? max(0, min(1, fraction)) : 0,
             tint: tint,
             track: hovered ? Theme.trackOnHover(scheme) : Theme.track(scheme),
             thickness: 3

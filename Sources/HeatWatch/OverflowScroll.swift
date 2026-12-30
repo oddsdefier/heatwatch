@@ -14,6 +14,7 @@ struct OverflowScroll<Content: View>: View {
         ScrollView(.vertical) {
             content
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    guard height.isFinite, height >= 0 else { return }
                     if abs(height - measure.height) > 0.5 {
                         measure.height = height
                     }
@@ -40,10 +41,12 @@ private struct ScrollerStyle: NSViewRepresentable {
 
     func updateNSView(_ view: Anchor, context: Context) {
         let environment = context.environment
-        view.tint = NSColor(Theme.scrollThumb(environment.colorScheme, contrast: environment.colorSchemeContrast))
+        view.updateAppearance(scheme: environment.colorScheme, contrast: environment.colorSchemeContrast)
     }
 
     final class Anchor: NSView {
+        private var lastScheme: ColorScheme?
+        private var lastContrast: ColorSchemeContrast?
         var tint = NSColor.clear {
             didSet {
                 if tint != oldValue, let scroller = enclosingScrollView?.verticalScroller as? SlimScroller {
@@ -53,13 +56,27 @@ private struct ScrollerStyle: NSViewRepresentable {
             }
         }
 
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func updateAppearance(scheme: ColorScheme, contrast: ColorSchemeContrast) {
+            guard lastScheme != scheme || lastContrast != contrast else { return }
+            lastScheme = scheme
+            lastContrast = contrast
+            tint = NSColor(Theme.scrollThumb(scheme, contrast: contrast))
+        }
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard window != nil else { return }
             // SwiftUI attaches its scroller after it inserts the content view.
             DispatchQueue.main.async { [weak self] in
-                guard let self, let scroll = enclosingScrollView, let current = scroll.verticalScroller else { return }
-                if !(current is SlimScroller) {
+                guard let self, self.window != nil,
+                      let scroll = enclosingScrollView,
+                      let current = scroll.verticalScroller else { return }
+                if let existing = current as? SlimScroller {
+                    existing.tint = tint
+                    existing.needsDisplay = true
+                } else {
                     let scroller = SlimScroller(frame: current.frame)
                     scroller.tint = tint
                     scroll.verticalScroller = scroller
@@ -79,9 +96,12 @@ private final class SlimScroller: NSScroller {
     override func drawKnob() {
         let knob = rect(for: .knob)
         guard !knob.isEmpty else { return }
-        let thumb = NSRect(x: knob.midX - 1.5, y: knob.minY, width: 3, height: knob.height)
+        let width = min(3, knob.width)
+        guard width > 0, knob.height > 0 else { return }
+        let radius = width / 2
+        let thumb = NSRect(x: knob.midX - radius, y: knob.minY, width: width, height: knob.height)
         tint.setFill()
-        NSBezierPath(roundedRect: thumb, xRadius: 1.5, yRadius: 1.5).fill()
+        NSBezierPath(roundedRect: thumb, xRadius: radius, yRadius: radius).fill()
     }
 }
 
