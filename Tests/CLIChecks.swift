@@ -142,11 +142,60 @@ enum CLIChecks {
         precondition(tree.setThrottled(false) && tree.setPaused(false))
 
         log.signals = [:]
+        // Reparented grandchild 62 survives after parent 61 exits and is still tracked for resume/terminate.
+        log.nodes = [
+            ProcessTreeNode(pid: 50, ppid: 1, pgid: 50, birth: 5),
+            ProcessTreeNode(pid: 60, ppid: 50, pgid: 50, birth: 6),
+            ProcessTreeNode(pid: 61, ppid: 60, pgid: 50, birth: 7),
+            ProcessTreeNode(pid: 62, ppid: 61, pgid: 50, birth: 9)
+        ]
+        precondition(tree.setPaused(true))
+        // Parent 61 exits and 62 is reparented to PID 1. Resume and terminate must still reach 62.
+        log.nodes = [
+            ProcessTreeNode(pid: 50, ppid: 1, pgid: 50, birth: 5),
+            ProcessTreeNode(pid: 60, ppid: 50, pgid: 50, birth: 6),
+            ProcessTreeNode(pid: 62, ppid: 1, pgid: 50, birth: 9)
+        ]
+        log.signals = [:]
+        precondition(tree.setPaused(false))
+        precondition(log.signals[62] == [SIGCONT], "Reparented grandchild must be resumed via knownTargets")
+
+        log.signals = [:]
         tree.terminate()
-        precondition(log.signals == [60: [SIGCONT, SIGTERM], 61: [SIGCONT, SIGTERM]])
+        precondition(log.signals == [60: [SIGCONT, SIGTERM], 62: [SIGCONT, SIGTERM]])
         precondition(!tree.setPaused(true), "A pause after terminate would block the exit")
-        log.nodes = []
-        precondition(!tree.setPaused(false) && !tree.setThrottled(true))
+        precondition(!tree.setThrottled(true), "A throttle after terminate must be blocked")
+
+        // PID reuse safety: if root PID 60 exits and a new process reuses PID 60 with birth 999, never signal it.
+        let reuseLog = TreeLog([
+            ProcessTreeNode(pid: 60, ppid: 50, pgid: 50, birth: 6),
+            ProcessTreeNode(pid: 61, ppid: 60, pgid: 50, birth: 7)
+        ])
+        let reuseTree = SupervisedTree(rootPID: 60, adapter: reuseLog) { reuseLog.nodes }
+        precondition(reuseTree.setPaused(true))
+        reuseLog.nodes = [ProcessTreeNode(pid: 60, ppid: 1, pgid: 60, birth: 999)]
+        reuseLog.signals = [:]
+        precondition(!reuseTree.setPaused(false) && reuseLog.signals.isEmpty, "Reused root PID must never be signalled")
+        reuseTree.terminate()
+        precondition(reuseLog.signals.isEmpty, "Terminate must never signal reused root PID")
+
+        // Recycled child PID reuse safety: exited child 61's PID reused as a new process group leader must never be pulled in.
+        let childReuseLog = TreeLog([
+            ProcessTreeNode(pid: 60, ppid: 50, pgid: 60, birth: 6),
+            ProcessTreeNode(pid: 61, ppid: 60, pgid: 60, birth: 7)
+        ])
+        let childReuseTree = SupervisedTree(rootPID: 60, adapter: childReuseLog) { childReuseLog.nodes }
+        precondition(childReuseTree.setPaused(true))
+        // Child 61 exits, and an unrelated process reuses PID 61 as PGID 61 with a new birth.
+        childReuseLog.nodes = [
+            ProcessTreeNode(pid: 60, ppid: 50, pgid: 60, birth: 6),
+            ProcessTreeNode(pid: 61, ppid: 1, pgid: 61, birth: 888),
+            ProcessTreeNode(pid: 62, ppid: 61, pgid: 61, birth: 889)
+        ]
+        childReuseLog.signals = [:]
+        childReuseTree.terminate()
+        precondition(childReuseLog.signals == [60: [SIGCONT, SIGTERM]],
+                     "Recycled child PID and its new PGID must never be signalled: \(childReuseLog.signals)")
     }
 
     static func run() {
@@ -183,9 +232,13 @@ enum CLIChecks {
             precondition(adapter.stdoutLines.count == 1 && adapter.stdoutLines[0].contains("\"exitCode\":\(expected)"))
         }
 
-        // 3. Strict first-arg dispatch: `status --diagnose` stays in status (never preempted by --diagnose).
+        // 3. Strict first-arg dispatch: `status --diagnose` stays in status (rejected as unknown flag, never preempted by --diagnose).
+        let diagInStatusAdapter = FakeCLIAdapter(sensors: [obs(cpu: 50)])
+        let diagInStatusRC = HeatWatchCLI.runIfRequested(arguments: ["HeatWatch", "status", "--diagnose", "--redacted"], adapter: diagInStatusAdapter)
+        precondition(diagInStatusRC == 2 && diagInStatusAdapter.stdoutLines.isEmpty && diagInStatusAdapter.sleeps.isEmpty)
+
         let statusAdapter = FakeCLIAdapter(sensors: [obs(cpu: 50)])
-        let statusRC = HeatWatchCLI.runIfRequested(arguments: ["HeatWatch", "status", "--diagnose", "--redacted"], adapter: statusAdapter)
+        let statusRC = HeatWatchCLI.runIfRequested(arguments: ["HeatWatch", "status", "--compact", "--redacted"], adapter: statusAdapter)
         precondition(statusRC == 0 && statusAdapter.stdoutLines.count == 1 && statusAdapter.stdoutLines[0].contains("\"v\":2"))
         precondition(statusAdapter.sleeps == [1.0])
 
@@ -204,21 +257,34 @@ enum CLIChecks {
         )
         precondition(waitTimeout == 10 && timeoutAdapter.sleeps == [5.0, 5.0])
 
-        // 5. Uniform strict numeric validation rejects invalid AND out-of-range flags with exit code 2.
+        // 5. Uniform strict numeric validation and unknown/conflicting flag rejection with exit code 2.
         for badArgs in [
             ["HeatWatch", "gate", "--max-temp", "abc"],
             ["HeatWatch", "gate", "--max-temp", "150"],
             ["HeatWatch", "gate", "--timeout", "1"],
             ["HeatWatch", "gate", "--interval", "1"],
+            ["HeatWatch", "gate", "--unknown"],
+            ["HeatWatch", "budget", "--bogus"],
+            ["HeatWatch", "agents", "--bogus"],
             ["HeatWatch", "status", "--top", "99"],
             ["HeatWatch", "status", "--top", "nope"],
+            ["HeatWatch", "status", "--full", "--redacted"],
+            ["HeatWatch", "status", "--top", "5", "--top", "5"],
+            ["HeatWatch", "status", "--redact"],
+            ["HeatWatch", "status", "--full", "--compact"],
             ["HeatWatch", "--diagnose", "--samples", "0"],
-            ["HeatWatch", "--diagnose", "--samples", "999"]
+            ["HeatWatch", "--diagnose", "--samples", "999"],
+            ["HeatWatch", "--diagnose", "--unknown"]
         ] {
             let adapter = FakeCLIAdapter(sensors: [obs(cpu: 50)])
             let rc = HeatWatchCLI.runIfRequested(arguments: badArgs, adapter: adapter)
             precondition(rc == 2 && !adapter.stderrLines.isEmpty, "Expected exit 2 for \(badArgs), got \(String(describing: rc))")
         }
+
+        // --help prints usage and returns exit 0.
+        let helpAdapter = FakeCLIAdapter(sensors: [obs(cpu: 50)])
+        precondition(HeatWatchCLI.runIfRequested(arguments: ["HeatWatch", "--help"], adapter: helpAdapter) == 0)
+        precondition(helpAdapter.stdoutLines.first?.contains("inspect") == true)
 
         // 6. --diagnose emits N snapshots spaced 5s apart.
         let diagAdapter = FakeCLIAdapter(sensors: [obs(cpu: 52), obs(cpu: 53)])
@@ -244,10 +310,12 @@ enum CLIChecks {
         precondition(agentsRC == 10 && agentsAdapter.stdoutLines.count == 1)
         precondition(agentsAdapter.stdoutLines[0].contains("Claude Code") && agentsAdapter.stdoutLines[0].contains("\"recommendedWorkers\""))
 
-        // 8. `run` validates missing command & inverted thresholds with exit code 2.
+        // 8. `run` validates missing command, unknown/duplicate flags, & inverted thresholds with exit code 2.
         for badRun in [
             ["HeatWatch", "run"],
             ["HeatWatch", "run", "--"],
+            ["HeatWatch", "run", "--agent"],
+            ["HeatWatch", "run", "--bogus", "--", "echo", "hi"],
             ["HeatWatch", "run", "--throttle-temp", "90", "--max-temp", "80", "--", "echo", "hi"],
             ["HeatWatch", "run", "--max-temp", "10", "--", "echo", "hi"]
         ] {
@@ -255,6 +323,15 @@ enum CLIChecks {
             let rc = HeatWatchCLI.runIfRequested(arguments: badRun, adapter: badAdapter)
             precondition(rc == 2, "Expected exit 2 for \(badRun), got \(String(describing: rc))")
         }
+
+        // 8b. `run` without outer `--` must not hijack a child command's own `--`.
+        let childDashAdapter = FakeCLIAdapter(sensors: [obs(cpu: 50)])
+        childDashAdapter.childPollsToRun = 1
+        let childDashRC = HeatWatchCLI.runIfRequested(
+            arguments: ["HeatWatch", "run", "echo", "--", "--flag"],
+            adapter: childDashAdapter
+        )
+        precondition(childDashRC == 0 && childDashAdapter.spawnedChild != nil)
 
         // 9. `run` dynamically shifts to E-cores, pauses at max-temp, resumes on hysteresis cooldown, and restores full speed.
         let runAdapter = FakeCLIAdapter(sensors: [
@@ -297,10 +374,42 @@ enum CLIChecks {
         // 10. `inspect` surfaces subsystem breakdown & redacts PIDs when requested.
         let inspectMissing = FakeCLIAdapter(sensors: [obs(cpu: 50)])
         precondition(HeatWatchCLI.runIfRequested(arguments: ["HeatWatch", "inspect"], adapter: inspectMissing) == 2)
+        precondition(HeatWatchCLI.runIfRequested(arguments: ["HeatWatch", "inspect", "Editor", "--bogus"], adapter: FakeCLIAdapter(sensors: [obs(cpu: 50)])) == 2)
 
-        let inspectAdapter = FakeCLIAdapter(sensors: [obs(cpu: 50)])
-        let inspectRC = HeatWatchCLI.runIfRequested(arguments: ["HeatWatch", "inspect", "Editor", "--redacted"], adapter: inspectAdapter)
-        precondition(inspectRC == 0 && inspectAdapter.stdoutLines.count == 1 && inspectAdapter.stdoutLines[0].contains("\"name\":\"Editor\""))
+        let braveContributor = Contributor(
+            id: "Brave Browser", name: "Brave Browser", cpu: 110, averageCPU: 105,
+            processCount: 4, memoryMB: 2800, gpuPercent: 42, wakeupsPerSec: 900
+        )
+        let braveWorkload = ContributorWorkload(
+            subsystems: [
+                WorkloadSubsystem(role: .gpuCompositor, processCount: 1, cpu: 40, gpuPercent: 42, memoryMB: 500, wakeupsPerSec: 500),
+                WorkloadSubsystem(role: .renderer, processCount: 2, cpu: 65, gpuPercent: 0, memoryMB: 2100, wakeupsPerSec: 400)
+            ],
+            topHelpers: [
+                WorkloadHelperSample(pid: 801, name: "Brave Browser Helper (GPU)", role: .gpuCompositor, cpu: 40, gpuPercent: 42, memoryMB: 500, wakeupsPerSec: 500, hasGPUClient: true)
+            ]
+        )
+        let braveSnap = Snapshot(
+            date: now, chip: "Apple M4", sensors: [], cpuTemperature: 76, cpuPeak: 80,
+            gpuTemperature: 64, batteryTemperature: 35, fanRPM: 2200, fanCount: 1,
+            gpuUsage: 55, charging: false, systemPowerWatts: 22.0, memoryPressure: .normal,
+            cpuCores: 10, thermalState: .normal,
+            contributors: [braveContributor], treeContributors: [braveContributor],
+            workloads: ["Brave Browser": braveWorkload],
+            processes: [], orphanedProcesses: [], observedProcesses: 8,
+            sampleSeconds: 5, evidenceSeconds: 30, explanation: "Warm", notice: nil
+        )
+        let inspectFull = FakeCLIAdapter(sensors: [SampleObservation(snapshot: braveSnap)])
+        let inspectFullRC = HeatWatchCLI.runIfRequested(arguments: ["HeatWatch", "inspect", "Brave"], adapter: inspectFull)
+        precondition(inspectFullRC == 0 && inspectFull.stdoutLines.count == 1)
+        precondition(inspectFull.stdoutLines[0].contains("\"name\":\"Brave Browser\"") && inspectFull.stdoutLines[0].contains("801"),
+                     "Unredacted inspect must include hot helper PID 801")
+
+        let inspectRedacted = FakeCLIAdapter(sensors: [SampleObservation(snapshot: braveSnap)])
+        let inspectRedactedRC = HeatWatchCLI.runIfRequested(arguments: ["HeatWatch", "inspect", "Brave", "--redacted"], adapter: inspectRedacted)
+        precondition(inspectRedactedRC == 0 && inspectRedacted.stdoutLines.count == 1)
+        precondition(inspectRedacted.stdoutLines[0].contains("\"name\":\"Brave Browser\"") && !inspectRedacted.stdoutLines[0].contains("801"),
+                     "Redacted inspect must strip helper PID 801: \(inspectRedacted.stdoutLines[0])")
 
         print("Passed HeatWatchCLI dispatch, budget/status/agents/inspect/gate/run/diagnose, and strict flag checks.")
     }

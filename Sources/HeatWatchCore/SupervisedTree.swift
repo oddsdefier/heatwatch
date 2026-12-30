@@ -10,6 +10,7 @@ public final class SupervisedTree: @unchecked Sendable {
     private let lock = NSLock()
     private var rootTarget: ProcessTarget?
     private var ownedPGIDs: Set<Int32>
+    private var knownTargets: Set<ProcessTarget> = []
     private var isTerminating = false
 
     /// `capture` reads the current process tree of this user. The run loop is synchronous, so the read is too.
@@ -28,6 +29,7 @@ public final class SupervisedTree: @unchecked Sendable {
     /// Returns true when the change took effect. A restore with a refused process returns false.
     public func setThrottled(_ enabled: Bool) -> Bool {
         lock.withLock {
+            if enabled && isTerminating { return false }
             let outcomes = currentTargets().map {
                 adapter.setBackgroundThrottle(pid: $0.pid, birth: $0.birth, enabled: enabled)
             }
@@ -40,8 +42,22 @@ public final class SupervisedTree: @unchecked Sendable {
     public func setPaused(_ paused: Bool) -> Bool {
         lock.withLock {
             if paused && isTerminating { return false }
-            let outcomes = currentTargets().map {
+            let targets = currentTargets()
+            let ordered: [ProcessTarget]
+            if paused, let root = rootTarget {
+                ordered = targets.sorted { ($0 == root ? 0 : 1) < ($1 == root ? 0 : 1) }
+            } else {
+                ordered = targets
+            }
+            var outcomes = ordered.map {
                 adapter.signal(pid: $0.pid, birth: $0.birth, signal: paused ? SIGSTOP : SIGCONT)
+            }
+            if paused {
+                let firstPass = Set(ordered)
+                let late = currentTargets().filter { !firstPass.contains($0) }
+                for target in late {
+                    outcomes.append(adapter.signal(pid: target.pid, birth: target.birth, signal: SIGSTOP))
+                }
             }
             return tookEffect(outcomes, needsAll: !paused)
         }
@@ -63,24 +79,58 @@ public final class SupervisedTree: @unchecked Sendable {
 
     private func captureRoot(in nodes: [ProcessTreeNode]) {
         guard rootTarget == nil, let match = nodes.first(where: { $0.pid == rootPID }) else { return }
-        rootTarget = ProcessTarget(pid: match.pid, birth: match.birth)
+        let target = ProcessTarget(pid: match.pid, birth: match.birth)
+        rootTarget = target
+        knownTargets.insert(target)
     }
 
     private func currentTargets() -> [ProcessTarget] {
-        let nodes = capture()
-        captureRoot(in: nodes)
+        let rawNodes = capture()
+        captureRoot(in: rawNodes)
+
+        let rootAlive: Bool
+        let filteredNodes: [ProcessTreeNode]
+        if let rootTarget {
+            rootAlive = adapter.isAlive(pid: rootTarget.pid, birth: rootTarget.birth)
+            filteredNodes = rawNodes.filter { !($0.pid == rootPID && $0.birth != rootTarget.birth) }
+        } else {
+            rootAlive = true
+            filteredNodes = rawNodes
+        }
+
+        // Prune exited targets and retain only PGIDs still backed by live verified targets
+        // so a recycled child PID cannot pull an unrelated process group into the supervised tree.
+        knownTargets = knownTargets.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
+        var liveNodesByTarget: [ProcessTarget: ProcessTreeNode] = [:]
+        liveNodesByTarget.reserveCapacity(filteredNodes.count)
+        for node in filteredNodes {
+            liveNodesByTarget[ProcessTarget(pid: node.pid, birth: node.birth)] = node
+        }
+        var livePGIDs = Set<Int32>()
+        if rootTarget == nil || rootAlive { livePGIDs.insert(rootPID) }
+        for target in knownTargets {
+            livePGIDs.insert(target.pid)
+            if let node = liveNodesByTarget[target], node.pgid > 1 {
+                livePGIDs.insert(node.pgid)
+            }
+        }
+        ownedPGIDs.formIntersection(livePGIDs)
+
         var targets = Set(ProcessController.terminationTargets(
-            roots: [rootPID],
+            roots: rootAlive ? [rootPID] : [],
             bundlePath: nil,
             includeBundleHelpers: false,
-            in: nodes,
+            in: filteredNodes,
             includeRoots: true,
+            excludedPID: adapter.selfPID(),
             excludedPGID: adapter.selfPGID(),
             extraOwnedPGIDs: ownedPGIDs
         ))
-        if let rootTarget, adapter.isAlive(pid: rootTarget.pid, birth: rootTarget.birth) {
+        if let rootTarget, rootAlive {
             targets.insert(rootTarget)
         }
+        targets.formUnion(knownTargets)
+        knownTargets.formUnion(targets)
         ownedPGIDs.formUnion(targets.map(\.pid))
         return Array(targets)
     }

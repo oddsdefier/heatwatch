@@ -184,19 +184,23 @@ public struct LiveProcessAdapter: ProcessAdapter {
               !bundleIdentifier.contains("/"),
               !bundleIdentifier.contains(".."),
               !homeDirectory.isEmpty else { return false }
-        let appSupport = "\(homeDirectory)/Library/Application Support/\(bundleIdentifier)/"
+        let home = homeDirectory.hasSuffix("/") ? String(homeDirectory.dropLast()) : homeDirectory
+        let appSupport = "\(home)/Library/Application Support/\(bundleIdentifier)/"
         if executablePath.hasPrefix(appSupport) { return true }
-        let caches = "\(homeDirectory)/Library/Caches/\(bundleIdentifier)/"
+        let caches = "\(home)/Library/Caches/\(bundleIdentifier)/"
         return executablePath.hasPrefix(caches)
     }
 
     public static func isSafeUserLaunchdLabel(_ label: String) -> Bool {
+        let lower = label.lowercased()
         guard !label.isEmpty,
-              !label.hasPrefix("com.apple."),
-              !label.hasPrefix("application."),
+              !label.hasPrefix("-"),
+              !lower.hasPrefix("com.apple."),
+              !lower.hasPrefix("application."),
               !label.contains("/"),
               !label.contains(".."),
-              !label.contains(where: \.isWhitespace) else { return false }
+              !label.contains(where: \.isWhitespace),
+              !label.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else { return false }
         return true
     }
 
@@ -205,7 +209,7 @@ public struct LiveProcessAdapter: ProcessAdapter {
         for line in output.split(whereSeparator: \.isNewline) {
             let parts = line.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
             guard parts.count == 3, let pid = Int32(parts[0]), pid > 1 else { continue }
-            let label = String(parts[2])
+            let label = String(parts[2]).trimmingCharacters(in: .whitespacesAndNewlines)
             if isSafeUserLaunchdLabel(label) {
                 result[pid] = label
             }
@@ -219,6 +223,7 @@ public struct LiveProcessAdapter: ProcessAdapter {
         task.arguments = arguments
         task.environment = ["LC_ALL": "C", "PATH": "/usr/bin:/bin"]
         let pipe = Pipe()
+        task.standardInput = FileHandle.nullDevice
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
         do {
@@ -231,7 +236,8 @@ public struct LiveProcessAdapter: ProcessAdapter {
         try? pipe.fileHandleForWriting.close()
         let fd = pipe.fileHandleForReading.fileDescriptor
         defer { try? pipe.fileHandleForReading.close() }
-        guard fcntl(fd, F_SETFL, O_NONBLOCK) >= 0 else {
+        let currentFlags = fcntl(fd, F_GETFL, 0)
+        guard currentFlags >= 0, fcntl(fd, F_SETFL, currentFlags | O_NONBLOCK) >= 0 else {
             if task.isRunning { kill(task.processIdentifier, SIGKILL) }
             task.waitUntilExit()
             return nil
@@ -240,19 +246,28 @@ public struct LiveProcessAdapter: ProcessAdapter {
         var buffer = [UInt8](repeating: 0, count: 4096)
         let deadline = MonotonicClock.nowSeconds() + timeoutSeconds
         var reachedEnd = false
-        while MonotonicClock.nowSeconds() < deadline {
+        while true {
+            let now = MonotonicClock.nowSeconds()
+            if now >= deadline { break }
             let count = read(fd, &buffer, buffer.count)
             if count > 0 {
                 data.append(contentsOf: buffer.prefix(count))
                 if data.count > 524_288 { break }
             } else if count == 0 {
                 reachedEnd = true
-                if !task.isRunning { break }
-                Thread.sleep(forTimeInterval: 0.005)
-            } else if errno == EAGAIN || errno == EINTR {
+                break
+            } else if errno == EINTR {
+                continue
+            } else if errno == EAGAIN {
+                let remainingMs = max(1, min(20, Int(((deadline - now) * 1000).rounded(.up))))
                 var event = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                _ = poll(&event, 1, 20)
+                _ = poll(&event, 1, Int32(remainingMs))
             } else { break }
+        }
+        if reachedEnd {
+            while task.isRunning && MonotonicClock.nowSeconds() < deadline {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
         }
         guard reachedEnd, !task.isRunning else {
             if task.isRunning { kill(task.processIdentifier, SIGKILL) }
@@ -269,6 +284,7 @@ public struct LiveProcessAdapter: ProcessAdapter {
         task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         task.arguments = arguments
         task.environment = ["LC_ALL": "C", "PATH": "/usr/bin:/bin"]
+        task.standardInput = FileHandle.nullDevice
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice
         do {
@@ -306,8 +322,10 @@ public struct ProcessScope: Equatable, Sendable {
 
     public init(_ control: ContributorControl) {
         let primary = control.primaryPID.map { ProcessTarget(pid: $0, birth: control.primaryBSDBirth) }
+        var resolvedRoots = Set(control.rootPIDs)
+        if let primary { resolvedRoots.insert(primary.pid) }
         self.init(
-            roots: control.rootPIDs.isEmpty ? Set(primary.map { [$0.pid] } ?? []) : Set(control.rootPIDs),
+            roots: resolvedRoots,
             primary: primary,
             applicationPath: control.primaryApplicationPath
         )
@@ -321,7 +339,8 @@ public struct ProcessScope: Equatable, Sendable {
         self.roots = roots
         // A zero birth stamp cannot prove identity, so the scope skips that target.
         explicitTargets = Set([primary].compactMap { $0 }.filter { $0.birth != 0 })
-        bundlePath = applicationPath.map { LiveProcessAdapter.canonicalPath(URL(fileURLWithPath: $0)) }
+        let nonEmptyPath = applicationPath.flatMap { $0.isEmpty ? nil : $0 }
+        bundlePath = nonEmptyPath.map { LiveProcessAdapter.canonicalPath(URL(fileURLWithPath: $0)) }
         bundleIdentifier = bundlePath.flatMap { Bundle(url: URL(fileURLWithPath: $0))?.bundleIdentifier }
     }
 }
@@ -339,7 +358,7 @@ public actor ProcessController {
         self.adapter = adapter
     }
 
-    public var isBusy: Bool { activeTask != nil }
+    public var isBusy: Bool { activeID != nil }
 
     /// Returns live PIDs currently shifted to Efficiency cores by HeatWatch (manual or automatic).
     public func throttledPIDs() -> Set<Int32> {
@@ -360,6 +379,44 @@ public actor ProcessController {
         autoThrottled = autoThrottled.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
     }
 
+    private nonisolated func verifyExpansionInputs(
+        roots: Set<Int32>,
+        ownedPGIDs: Set<Int32>,
+        explicitTargets: Set<ProcessTarget>,
+        nodes: [ProcessTreeNode],
+        pruneDeadPGIDs: Bool = true
+    ) -> (roots: Set<Int32>, ownedPGIDs: Set<Int32>, nodes: [ProcessTreeNode], verifiedExplicit: Set<ProcessTarget>) {
+        var validRoots = roots
+        var validPGIDs = ownedPGIDs
+        var recycledPIDs = Set<Int32>()
+        var verifiedExplicit = Set<ProcessTarget>()
+        let selfPID = adapter.selfPID()
+        var birthByPID: [Int32: UInt64] = [:]
+        for node in nodes { birthByPID[node.pid] = node.birth }
+
+        for target in explicitTargets {
+            guard target.pid > 1, target.pid != selfPID, target.birth != 0 else {
+                validRoots.remove(target.pid)
+                validPGIDs.remove(target.pid)
+                continue
+            }
+            if let liveBirth = birthByPID[target.pid], liveBirth != target.birth {
+                recycledPIDs.insert(target.pid)
+                validRoots.remove(target.pid)
+                validPGIDs.remove(target.pid)
+                continue
+            }
+            if adapter.isAlive(pid: target.pid, birth: target.birth) {
+                verifiedExplicit.insert(target)
+            } else {
+                validRoots.remove(target.pid)
+                if pruneDeadPGIDs { validPGIDs.remove(target.pid) }
+            }
+        }
+        let filteredNodes = recycledPIDs.isEmpty ? nodes : nodes.filter { !recycledPIDs.contains($0.pid) }
+        return (validRoots, validPGIDs, filteredNodes, verifiedExplicit)
+    }
+
     public func previewDescendants(
         roots: Set<Int32>,
         bundlePath: String?,
@@ -376,6 +433,7 @@ public actor ProcessController {
             includeBundleHelpers: includeBundleHelpers,
             in: nodes,
             includeRoots: false,
+            excludedPID: adapter.selfPID(),
             excludedPGID: adapter.selfPGID(),
             extraOwnedPGIDs: roots
         )
@@ -383,26 +441,40 @@ public actor ProcessController {
 
     /// Freezes the target process and all verified same-user descendants (rescanning once for late forks).
     public func pauseTree(root: ProcessTarget) async -> PauseOutcome {
+        let selfPID = adapter.selfPID()
+        guard root.birth != 0, root.pid > 1, root.pid != selfPID,
+              adapter.isAlive(pid: root.pid, birth: root.birth) else {
+            return .alreadyExited
+        }
         let selfPGID = adapter.selfPGID()
-        var tracked = Set([root])
-        var ownedPGIDs: Set<Int32> = [root.pid]
         let firstNodes = await adapter.captureUserTree(targetBundle: nil)
+        let first = verifyExpansionInputs(
+            roots: [root.pid], ownedPGIDs: [root.pid], explicitTargets: [root], nodes: firstNodes
+        )
+        var tracked = first.verifiedExplicit
         tracked.formUnion(Self.terminationTargets(
-            roots: [root.pid], bundlePath: nil, includeBundleHelpers: false,
-            in: firstNodes, includeRoots: true, excludedPGID: selfPGID, extraOwnedPGIDs: ownedPGIDs
+            roots: first.roots, bundlePath: nil, includeBundleHelpers: false,
+            in: first.nodes, includeRoots: true, excludedPID: selfPID,
+            excludedPGID: selfPGID, extraOwnedPGIDs: first.ownedPGIDs
         ))
-        ownedPGIDs.formUnion(tracked.map(\.pid))
+        let ownedPGIDs = first.ownedPGIDs.union(tracked.map(\.pid))
 
+        // Freeze the root first so it cannot fork more workers while children are being paused.
+        let ordered = tracked.sorted { ($0 == root ? 0 : 1) < ($1 == root ? 0 : 1) }
         var pausedCount = 0
-        for target in tracked {
+        for target in ordered {
             if adapter.signal(pid: target.pid, birth: target.birth, signal: SIGSTOP) == .sent {
                 pausedCount += 1
             }
         }
         let secondNodes = await adapter.captureUserTree(targetBundle: nil)
+        let second = verifyExpansionInputs(
+            roots: [root.pid], ownedPGIDs: ownedPGIDs, explicitTargets: [root], nodes: secondNodes
+        )
         let lateTargets = Self.terminationTargets(
-            roots: [root.pid], bundlePath: nil, includeBundleHelpers: false,
-            in: secondNodes, includeRoots: true, excludedPGID: selfPGID, extraOwnedPGIDs: ownedPGIDs
+            roots: second.roots, bundlePath: nil, includeBundleHelpers: false,
+            in: second.nodes, includeRoots: true, excludedPID: selfPID,
+            excludedPGID: selfPGID, extraOwnedPGIDs: second.ownedPGIDs
         )
         for target in lateTargets where !tracked.contains(target) {
             if adapter.signal(pid: target.pid, birth: target.birth, signal: SIGSTOP) == .sent {
@@ -415,13 +487,22 @@ public actor ProcessController {
 
     /// Resumes the target process and all verified same-user descendants.
     public func resumeTree(root: ProcessTarget) async -> PauseOutcome {
+        let selfPID = adapter.selfPID()
+        guard root.birth != 0, root.pid > 1, root.pid != selfPID,
+              adapter.isAlive(pid: root.pid, birth: root.birth) else {
+            return .alreadyExited
+        }
         let selfPGID = adapter.selfPGID()
         let nodes = await adapter.captureUserTree(targetBundle: nil)
+        let verified = verifyExpansionInputs(
+            roots: [root.pid], ownedPGIDs: [root.pid], explicitTargets: [root], nodes: nodes
+        )
         var targets = Set(Self.terminationTargets(
-            roots: [root.pid], bundlePath: nil, includeBundleHelpers: false,
-            in: nodes, includeRoots: true, excludedPGID: selfPGID, extraOwnedPGIDs: [root.pid]
+            roots: verified.roots, bundlePath: nil, includeBundleHelpers: false,
+            in: verified.nodes, includeRoots: true, excludedPID: selfPID,
+            excludedPGID: selfPGID, extraOwnedPGIDs: verified.ownedPGIDs
         ))
-        targets.insert(root)
+        targets.formUnion(verified.verifiedExplicit)
         var resumedCount = 0
         for target in targets {
             if adapter.signal(pid: target.pid, birth: target.birth, signal: SIGCONT) == .sent {
@@ -477,15 +558,21 @@ public actor ProcessController {
             targetBundle: scope.bundlePath,
             bundleIdentifier: scope.bundleIdentifier
         )
-        return Set(Self.terminationTargets(
-            roots: scope.roots,
+        let verified = verifyExpansionInputs(
+            roots: scope.roots, ownedPGIDs: ownedPGIDs, explicitTargets: scope.explicitTargets, nodes: nodes
+        )
+        var targets = Set(Self.terminationTargets(
+            roots: verified.roots,
             bundlePath: scope.bundlePath,
             includeBundleHelpers: scope.includesBundleHelpers,
-            in: nodes,
+            in: verified.nodes,
             includeRoots: true,
+            excludedPID: adapter.selfPID(),
             excludedPGID: adapter.selfPGID(),
-            extraOwnedPGIDs: ownedPGIDs
+            extraOwnedPGIDs: verified.ownedPGIDs
         ))
+        targets.formUnion(verified.verifiedExplicit)
+        return targets
     }
 
     private func shiftToEfficiencyCores(_ targets: Set<ProcessTarget>, automatic: Bool) -> Int {
@@ -529,25 +616,32 @@ public actor ProcessController {
         bundleIdentifier: String? = nil,
         includeBundleHelpers: Bool = false
     ) async -> TeardownOutcome {
-        guard activeTask == nil else { return .busy }
+        guard activeID == nil else { return .busy }
         return await runSingleFlight(cancelExisting: false) { [self] in
+            let selfPID = adapter.selfPID()
             let selfPGID = adapter.selfPGID()
             let initialNodes = await adapter.captureUserTree(
                 targetBundle: includeBundleHelpers ? bundlePath : nil,
                 bundleIdentifier: includeBundleHelpers ? bundleIdentifier : nil
             )
+            if Task.isCancelled { return .cancelled }
+            let verified = verifyExpansionInputs(
+                roots: [root.pid], ownedPGIDs: [root.pid], explicitTargets: [root], nodes: initialNodes
+            )
             var tracked = Set(Self.terminationTargets(
-                roots: [root.pid],
+                roots: verified.roots,
                 bundlePath: bundlePath,
                 includeBundleHelpers: includeBundleHelpers,
-                in: initialNodes,
+                in: verified.nodes,
                 includeRoots: true,
+                excludedPID: selfPID,
                 excludedPGID: selfPGID,
-                extraOwnedPGIDs: [root.pid]
+                extraOwnedPGIDs: verified.ownedPGIDs
             ))
-            tracked.insert(root)
-            var ownedPGIDs = Set(tracked.map(\.pid))
+            tracked.formUnion(verified.verifiedExplicit)
+            var ownedPGIDs = verified.ownedPGIDs.union(tracked.map(\.pid))
             let launchdState = await bootoutLaunchAgents(for: tracked)
+            if Task.isCancelled { return .cancelled }
 
             for target in tracked {
                 _ = adapter.signal(pid: target.pid, birth: target.birth, signal: SIGCONT)
@@ -565,14 +659,21 @@ public actor ProcessController {
                         bundleIdentifier: includeBundleHelpers ? bundleIdentifier : nil
                     )
                     if Task.isCancelled { return .cancelled }
-                    let fresh = Self.terminationTargets(
+                    let step = verifyExpansionInputs(
                         roots: rootAlive ? [root.pid] : [],
+                        ownedPGIDs: ownedPGIDs,
+                        explicitTargets: [root],
+                        nodes: freshNodes
+                    )
+                    let fresh = Self.terminationTargets(
+                        roots: step.roots,
                         bundlePath: bundlePath,
                         includeBundleHelpers: includeBundleHelpers,
-                        in: freshNodes,
+                        in: step.nodes,
                         includeRoots: true,
+                        excludedPID: selfPID,
                         excludedPGID: selfPGID,
-                        extraOwnedPGIDs: ownedPGIDs
+                        extraOwnedPGIDs: step.ownedPGIDs
                     )
                     for item in fresh where tracked.insert(item).inserted {
                         ownedPGIDs.insert(item.pid)
@@ -589,6 +690,7 @@ public actor ProcessController {
             }
 
             let childrenOnly = tracked.filter { $0 != root }
+            let diedBeforeSweep = childrenOnly.filter { !adapter.isAlive(pid: $0.pid, birth: $0.birth) }.count
             let sweep = await gracefulThenForceSweep(
                 initialTargets: childrenOnly,
                 bundlePath: bundlePath,
@@ -600,7 +702,7 @@ public actor ProcessController {
             )
             if Task.isCancelled { return .cancelled }
             return .completed(
-                stoppedCount: max(childrenOnly.count, sweep.stopped),
+                stoppedCount: diedBeforeSweep + sweep.stopped,
                 remainingCount: sweep.remaining,
                 respawnedLaunchdLabels: sweep.respawnedLabels
             )
@@ -620,13 +722,15 @@ public actor ProcessController {
         onStillOpenAfterGrace: (@Sendable () async -> Void)? = nil,
         activeRootPIDs: @escaping @Sendable () async -> Set<Int32>
     ) async -> TeardownOutcome {
-        guard activeTask == nil else { return .busy }
+        guard activeID == nil else { return .busy }
         return await runSingleFlight(cancelExisting: false) { [self] in
+            let selfPID = adapter.selfPID()
             let selfPGID = adapter.selfPGID()
             let initialNodes = await adapter.captureUserTree(
                 targetBundle: includeBundleHelpers ? bundlePath : nil,
                 bundleIdentifier: includeBundleHelpers ? bundleIdentifier : nil
             )
+            if Task.isCancelled { return .cancelled }
             let rootTargets = initialNodes
                 .filter { roots.contains($0.pid) }
                 .map { ProcessTarget(pid: $0.pid, birth: $0.birth) }
@@ -636,16 +740,19 @@ public actor ProcessController {
                 includeBundleHelpers: includeBundleHelpers,
                 in: initialNodes,
                 includeRoots: false,
+                excludedPID: selfPID,
                 excludedPGID: selfPGID,
                 extraOwnedPGIDs: roots
             ))
             var ownedPGIDs = roots.union(tracked.map(\.pid))
             let rootLaunchd = await bootoutLaunchAgents(for: Set(rootTargets))
+            if Task.isCancelled { return .cancelled }
 
             for target in rootTargets where adapter.isAlive(pid: target.pid, birth: target.birth) {
                 _ = adapter.signal(pid: target.pid, birth: target.birth, signal: SIGCONT)
             }
             let accepted = await onBeforeWait()
+            if Task.isCancelled { return .cancelled }
             if !accepted {
                 for target in rootTargets where adapter.isAlive(pid: target.pid, birth: target.birth) {
                     _ = adapter.signal(pid: target.pid, birth: target.birth, signal: SIGTERM)
@@ -658,11 +765,18 @@ public actor ProcessController {
             for tick in 0..<40 {
                 if Task.isCancelled { return .cancelled }
                 let stillLiveRoots = await activeRootPIDs()
-                let kernelDead = !rootTargets.isEmpty && rootTargets.allSatisfy { !adapter.isAlive(pid: $0.pid, birth: $0.birth) }
+                if Task.isCancelled { return .cancelled }
+                let kernelDead = !stillLiveRoots.isEmpty && stillLiveRoots.allSatisfy { pid in
+                    if let target = rootTargets.first(where: { $0.pid == pid }) {
+                        return !adapter.isAlive(pid: target.pid, birth: target.birth)
+                    }
+                    return false
+                }
                 if stillLiveRoots.isEmpty || kernelDead { break }
 
                 if tick == 9 {
                     let canSIGTERM = await shouldEscalateRootsToSIGTERM?(stillLiveRoots) ?? false
+                    if Task.isCancelled { return .cancelled }
                     if canSIGTERM && !escalatedRoots {
                         escalatedRoots = true
                         for target in rootTargets where adapter.isAlive(pid: target.pid, birth: target.birth) {
@@ -672,6 +786,7 @@ public actor ProcessController {
                     } else if !nudgedRegularApp {
                         nudgedRegularApp = true
                         await onStillOpenAfterGrace?()
+                        if Task.isCancelled { return .cancelled }
                     }
                 }
 
@@ -687,6 +802,7 @@ public actor ProcessController {
                         includeBundleHelpers: includeBundleHelpers,
                         in: freshNodes,
                         includeRoots: false,
+                        excludedPID: selfPID,
                         excludedPGID: selfPGID,
                         extraOwnedPGIDs: ownedPGIDs
                     )
@@ -698,6 +814,7 @@ public actor ProcessController {
 
             if Task.isCancelled { return .cancelled }
             let remainingAppRoots = await activeRootPIDs()
+            if Task.isCancelled { return .cancelled }
             let stillOpen = remainingAppRoots.contains { pid in
                 if let target = rootTargets.first(where: { $0.pid == pid }) {
                     return adapter.isAlive(pid: target.pid, birth: target.birth)
@@ -735,25 +852,32 @@ public actor ProcessController {
         onForceTerminateRoots: (@Sendable () async -> Void)? = nil
     ) async -> TeardownOutcome {
         await runSingleFlight(cancelExisting: true) { [self] in
+            let selfPID = adapter.selfPID()
             let selfPGID = adapter.selfPGID()
             let initialNodes = await adapter.captureUserTree(
                 targetBundle: includeBundleHelpers ? bundlePath : nil,
                 bundleIdentifier: includeBundleHelpers ? bundleIdentifier : nil
             )
+            if Task.isCancelled { return .cancelled }
+            let verified = verifyExpansionInputs(
+                roots: roots, ownedPGIDs: roots, explicitTargets: explicitTargets, nodes: initialNodes
+            )
             var tracked = Set(Self.terminationTargets(
-                roots: roots,
+                roots: verified.roots,
                 bundlePath: bundlePath,
                 includeBundleHelpers: includeBundleHelpers,
-                in: initialNodes,
+                in: verified.nodes,
                 includeRoots: true,
+                excludedPID: selfPID,
                 excludedPGID: selfPGID,
-                extraOwnedPGIDs: roots
+                extraOwnedPGIDs: verified.ownedPGIDs
             ))
-            tracked.formUnion(explicitTargets)
-            let ownedPGIDs = roots.union(tracked.map(\.pid))
+            tracked.formUnion(verified.verifiedExplicit)
+            let ownedPGIDs = verified.ownedPGIDs.union(tracked.map(\.pid))
             let result = await runForceKillWaves(
                 initialTargets: tracked,
-                roots: roots,
+                roots: verified.roots,
+                explicitTargets: explicitTargets,
                 bundlePath: bundlePath,
                 bundleIdentifier: bundleIdentifier,
                 includeBundleHelpers: includeBundleHelpers,
@@ -776,18 +900,34 @@ public actor ProcessController {
         cancelExisting: Bool,
         _ work: @escaping @Sendable () async -> TeardownOutcome
     ) async -> TeardownOutcome {
+        let previous: Task<TeardownOutcome, Never>?
         if cancelExisting {
-            activeTask?.cancel()
-            activeTask = nil
-            activeID = nil
-        } else if activeTask != nil {
+            previous = activeTask
+            previous?.cancel()
+        } else if activeID != nil {
             return .busy
+        } else {
+            previous = nil
         }
         let id = UUID()
-        let task = Task { await work() }
         activeID = id
+        if let previous {
+            _ = await previous.value
+        }
+        guard activeID == id, !Task.isCancelled else {
+            if activeID == id {
+                activeTask = nil
+                activeID = nil
+            }
+            return .cancelled
+        }
+        let task = Task { await work() }
         activeTask = task
-        let outcome = await task.value
+        let outcome = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
         if activeID == id {
             activeTask = nil
             activeID = nil
@@ -805,21 +945,23 @@ public actor ProcessController {
         let labelsByPID = await adapter.userLaunchdLabelsByPID()
         guard !labelsByPID.isEmpty else { return (alreadyAttempted, [], []) }
 
+        let selfPID = adapter.selfPID()
         var attempted = alreadyAttempted
         var failed = Set<String>()
         var bootedOutPIDs = Set<Int32>()
 
-        var pidsByLabel: [String: [Int32]] = [:]
-        for target in targets {
+        var targetsByLabel: [String: [ProcessTarget]] = [:]
+        for target in targets where target.pid != selfPID && adapter.isAlive(pid: target.pid, birth: target.birth) {
             if let label = labelsByPID[target.pid] {
-                pidsByLabel[label, default: []].append(target.pid)
+                targetsByLabel[label, default: []].append(target)
             }
         }
-        for (label, pids) in pidsByLabel.sorted(by: { $0.key < $1.key }) {
+        for (label, labelTargets) in targetsByLabel.sorted(by: { $0.key < $1.key }) {
             guard !attempted.contains(label) else { continue }
+            guard labelTargets.contains(where: { adapter.isAlive(pid: $0.pid, birth: $0.birth) }) else { continue }
             attempted.insert(label)
             if await adapter.bootoutUserLaunchAgent(label: label) {
-                bootedOutPIDs.formUnion(pids)
+                bootedOutPIDs.formUnion(labelTargets.map(\.pid))
             } else {
                 failed.insert(label)
             }
@@ -829,23 +971,33 @@ public actor ProcessController {
 
     private func scanTargets(
         roots: Set<Int32>,
+        explicitTargets: Set<ProcessTarget> = [],
         bundlePath: String?,
         bundleIdentifier: String?,
         includeBundleHelpers: Bool,
-        ownedPGIDs: Set<Int32>
+        ownedPGIDs: Set<Int32>,
+        pruneDeadPGIDs: Bool = true
     ) async -> [ProcessTarget] {
         let nodes = await adapter.captureUserTree(
             targetBundle: includeBundleHelpers ? bundlePath : nil,
             bundleIdentifier: includeBundleHelpers ? bundleIdentifier : nil
         )
-        return Self.terminationTargets(
+        let verified = verifyExpansionInputs(
             roots: roots,
+            ownedPGIDs: ownedPGIDs,
+            explicitTargets: explicitTargets,
+            nodes: nodes,
+            pruneDeadPGIDs: pruneDeadPGIDs
+        )
+        return Self.terminationTargets(
+            roots: verified.roots,
             bundlePath: bundlePath,
             includeBundleHelpers: includeBundleHelpers,
-            in: nodes,
+            in: verified.nodes,
             includeRoots: true,
+            excludedPID: adapter.selfPID(),
             excludedPGID: adapter.selfPGID(),
-            extraOwnedPGIDs: ownedPGIDs
+            extraOwnedPGIDs: verified.ownedPGIDs
         )
     }
 
@@ -870,6 +1022,7 @@ public actor ProcessController {
             includeBundleHelpers: includeBundleHelpers,
             ownedPGIDs: ownedPGIDs
         )
+        if Task.isCancelled { return (0, 0, []) }
         tracked.formUnion(initialFresh)
         ownedPGIDs.formUnion(initialFresh.map(\.pid))
 
@@ -879,6 +1032,7 @@ public actor ProcessController {
             for _ in 0..<steps where !survivors.isEmpty {
                 if Task.isCancelled { return (0, survivors.count, []) }
                 await adapter.sleep(milliseconds: 150)
+                if Task.isCancelled { return (0, survivors.count, []) }
                 let fresh = await scanTargets(
                     roots: [],
                     bundlePath: bundlePath,
@@ -894,6 +1048,7 @@ public actor ProcessController {
         if survivors.isEmpty {
             if !protectedLabels.isEmpty && !Task.isCancelled {
                 await adapter.sleep(milliseconds: 350)
+                if Task.isCancelled { return (0, 0, []) }
                 let lateFresh = await scanTargets(
                     roots: [],
                     bundlePath: bundlePath,
@@ -914,6 +1069,7 @@ public actor ProcessController {
 
         // Unload any same-user LaunchAgent backing surviving background helpers/daemons before signaling.
         let bootout = await bootoutLaunchAgents(for: survivors, alreadyAttempted: attemptedLabels)
+        if Task.isCancelled { return (0, survivors.count, []) }
         attemptedLabels = bootout.attempted
         protectedLabels.formUnion(bootout.failedLabels)
 
@@ -930,6 +1086,7 @@ public actor ProcessController {
         for _ in 0..<10 {
             if Task.isCancelled { return (signaled.count, survivors.count, []) }
             await adapter.sleep(milliseconds: 150)
+            if Task.isCancelled { return (signaled.count, survivors.count, []) }
             let fresh = await scanTargets(
                 roots: [],
                 bundlePath: bundlePath,
@@ -954,10 +1111,13 @@ public actor ProcessController {
                 protectedLaunchdLabels: protectedLabels,
                 onForceTerminateRoots: nil
             )
-            return (signaled.union(forced.killed).count, forced.remaining, forced.respawnedLabels)
+            let confirmedStopped = signaled.union(forced.killed)
+                .filter { !adapter.isAlive(pid: $0.pid, birth: $0.birth) }
+            return (confirmedStopped.count, forced.remaining, forced.respawnedLabels)
         }
 
         await adapter.sleep(milliseconds: 200)
+        if Task.isCancelled { return (signaled.count, 0, []) }
         let lateFresh = await scanTargets(
             roots: [],
             bundlePath: bundlePath,
@@ -979,14 +1139,18 @@ public actor ProcessController {
                 protectedLaunchdLabels: protectedLabels,
                 onForceTerminateRoots: nil
             )
-            return (signaled.union(forced.killed).count, forced.remaining, forced.respawnedLabels)
+            let confirmedStopped = signaled.union(forced.killed)
+                .filter { !adapter.isAlive(pid: $0.pid, birth: $0.birth) }
+            return (confirmedStopped.count, forced.remaining, forced.respawnedLabels)
         }
-        return (signaled.count, 0, [])
+        let confirmedStopped = signaled.filter { !adapter.isAlive(pid: $0.pid, birth: $0.birth) }
+        return (confirmedStopped.count, 0, [])
     }
 
     private func runForceKillWaves(
         initialTargets: Set<ProcessTarget>,
         roots: Set<Int32>,
+        explicitTargets: Set<ProcessTarget> = [],
         bundlePath: String?,
         bundleIdentifier: String?,
         includeBundleHelpers: Bool,
@@ -1004,14 +1168,18 @@ public actor ProcessController {
             if Task.isCancelled { break }
             if wave > 0 {
                 await adapter.sleep(milliseconds: 150)
+                if Task.isCancelled { break }
             }
             let waveFresh = await scanTargets(
                 roots: roots,
+                explicitTargets: explicitTargets,
                 bundlePath: bundlePath,
                 bundleIdentifier: bundleIdentifier,
                 includeBundleHelpers: includeBundleHelpers,
-                ownedPGIDs: ownedPGIDs
+                ownedPGIDs: ownedPGIDs,
+                pruneDeadPGIDs: false
             )
+            if Task.isCancelled { break }
             tracked.formUnion(waveFresh)
             ownedPGIDs.formUnion(waveFresh.map(\.pid))
             let alive = tracked.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
@@ -1019,6 +1187,7 @@ public actor ProcessController {
 
             // Unload same-user LaunchAgents backing alive targets so launchd won't respawn them.
             let bootout = await bootoutLaunchAgents(for: alive, alreadyAttempted: attemptedLabels)
+            if Task.isCancelled { break }
             attemptedLabels = bootout.attempted
             protectedLabels.formUnion(bootout.failedLabels)
             for target in alive where bootout.bootedOutPIDs.contains(target.pid) {
@@ -1031,11 +1200,14 @@ public actor ProcessController {
             }
             let postStopFresh = await scanTargets(
                 roots: roots,
+                explicitTargets: explicitTargets,
                 bundlePath: bundlePath,
                 bundleIdentifier: bundleIdentifier,
                 includeBundleHelpers: includeBundleHelpers,
-                ownedPGIDs: ownedPGIDs
+                ownedPGIDs: ownedPGIDs,
+                pruneDeadPGIDs: false
             )
+            if Task.isCancelled { break }
             tracked.formUnion(postStopFresh)
             ownedPGIDs.formUnion(postStopFresh.map(\.pid))
             let frozenAndLate = tracked.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
@@ -1044,6 +1216,7 @@ public actor ProcessController {
             }
             if wave == 0, let onForceTerminateRoots {
                 await onForceTerminateRoots()
+                if Task.isCancelled { break }
             }
             for target in frozenAndLate {
                 if adapter.signal(pid: target.pid, birth: target.birth, signal: SIGKILL) == .sent {
@@ -1060,12 +1233,15 @@ public actor ProcessController {
         if !protectedLabels.isEmpty && !Task.isCancelled {
             await adapter.sleep(milliseconds: 350)
         }
+        if Task.isCancelled { return (killed, 0, []) }
         let finalFresh = await scanTargets(
             roots: roots,
+            explicitTargets: explicitTargets,
             bundlePath: bundlePath,
             bundleIdentifier: bundleIdentifier,
             includeBundleHelpers: includeBundleHelpers,
-            ownedPGIDs: ownedPGIDs
+            ownedPGIDs: ownedPGIDs,
+            pruneDeadPGIDs: false
         )
         tracked.formUnion(finalFresh)
         let survivors = tracked.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
@@ -1086,13 +1262,14 @@ public actor ProcessController {
         includeBundleHelpers: Bool,
         in nodes: [ProcessTreeNode],
         includeRoots: Bool = false,
+        excludedPID: Int32 = 0,
         excludedPGID: Int32 = 0,
         extraOwnedPGIDs: Set<Int32> = []
     ) -> [ProcessTarget] {
         var childrenByParent: [Int32: [ProcessTreeNode]] = [:]
         var membersByPGID: [Int32: [ProcessTreeNode]] = [:]
         var byPID: [Int32: ProcessTreeNode] = [:]
-        for node in nodes where node.pid > 1 {
+        for node in nodes where node.pid > 1 && node.pid != excludedPID {
             byPID[node.pid] = node
             if node.ppid != node.pid {
                 childrenByParent[node.ppid, default: []].append(node)
@@ -1106,11 +1283,11 @@ public actor ProcessController {
         var ownedPGIDs = Set<Int32>()
         var queue: [Int32] = []
 
-        for pid in roots where pid > 1 {
+        for pid in roots where pid > 1 && pid != excludedPID {
             queue.append(pid)
         }
         if includeBundleHelpers {
-            for node in nodes where node.pid > 1 {
+            for node in nodes where node.pid > 1 && node.pid != excludedPID {
                 if let bundlePath, node.applicationPath == bundlePath {
                     queue.append(node.pid)
                 } else if node.inCompanionContainer {
@@ -1120,18 +1297,18 @@ public actor ProcessController {
         }
         for pgid in extraOwnedPGIDs where pgid > 1 && pgid != excludedPGID {
             ownedPGIDs.insert(pgid)
-            for member in membersByPGID[pgid] ?? [] {
+            for member in membersByPGID[pgid] ?? [] where member.pid != excludedPID {
                 queue.append(member.pid)
             }
         }
 
         while let current = queue.popLast() {
-            guard current > 1, visited.insert(current).inserted else { continue }
-            for child in childrenByParent[current] ?? [] where !visited.contains(child.pid) {
+            guard current > 1, current != excludedPID, visited.insert(current).inserted else { continue }
+            for child in childrenByParent[current] ?? [] where child.pid != excludedPID && !visited.contains(child.pid) {
                 queue.append(child.pid)
             }
             if current != excludedPGID && ownedPGIDs.insert(current).inserted {
-                for member in membersByPGID[current] ?? [] where !visited.contains(member.pid) {
+                for member in membersByPGID[current] ?? [] where member.pid != excludedPID && !visited.contains(member.pid) {
                     queue.append(member.pid)
                 }
             }

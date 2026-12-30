@@ -249,13 +249,22 @@ public final class LiveHardwareAdapter: HardwareAdapter {
         pathBuffer[0] = 0
         let length = hw_process_path(pid, &pathBuffer, UInt32(pathBuffer.count))
         guard length > 0 else { return "" }
-        return String(decoding: pathBuffer.prefix(Int(length)).map(UInt8.init(bitPattern:)), as: UTF8.self)
+        let count = min(Int(length), pathBuffer.count)
+        return pathBuffer.withUnsafeBytes { raw in
+            String(decoding: raw.prefix(count), as: UTF8.self)
+        }
     }
 
     public func readProcessTitle(pid: Int32) -> String {
         pathBuffer[0] = 0
-        guard hw_process_title(pid, &pathBuffer, UInt32(pathBuffer.count)) > 0 else { return "" }
-        return String(decoding: pathBuffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+        let length = hw_process_title(pid, &pathBuffer, UInt32(pathBuffer.count))
+        guard length > 0 else { return "" }
+        let limit = min(Int(length), pathBuffer.count)
+        return pathBuffer.withUnsafeBytes { raw in
+            let slice = raw.prefix(limit)
+            let nulIdx = slice.firstIndex(of: 0) ?? slice.endIndex
+            return String(decoding: slice[..<nulIdx], as: UTF8.self)
+        }
     }
 
     // Requests only numeric counters and start dates, never command lines.
@@ -294,16 +303,27 @@ public actor SamplingWorker {
 
 /// Pure curated sensor catalogs, parsing, and contributor explanation helpers.
 public enum SamplingCatalog {
+    private static func matchesChipGeneration(_ chip: String, _ token: String) -> Bool {
+        var searchStart = chip.startIndex
+        while let range = chip.range(of: token, range: searchStart..<chip.endIndex) {
+            if range.upperBound == chip.endIndex { return true }
+            let next = chip[range.upperBound]
+            if !(next.isASCII && next.isNumber) { return true }
+            searchStart = range.upperBound
+        }
+        return false
+    }
+
     public static func isSupportedChip(_ chip: String) -> Bool {
-        chip.contains("Apple M1")
-            || chip.contains("Apple M2")
-            || chip.contains("Apple M3")
-            || chip.contains("Apple M4")
+        matchesChipGeneration(chip, "Apple M1")
+            || matchesChipGeneration(chip, "Apple M2")
+            || matchesChipGeneration(chip, "Apple M3")
+            || matchesChipGeneration(chip, "Apple M4")
             || chip.contains("Intel")
     }
 
     public static func sensorCatalog(for chip: String) -> [SensorCatalogEntry] {
-        if chip.contains("Apple M4") {
+        if matchesChipGeneration(chip, "Apple M4") {
             let efficiency = ["Te05", "Te0S", "Te09", "Te0H"]
             let performance = [
                 "Tp01", "Tp05", "Tp09", "Tp0D", "Tp0V", "Tp0Y", "Tp0b", "Tp0e",
@@ -314,7 +334,7 @@ public enum SamplingCatalog {
             ]
             return buildCatalog(efficiency: efficiency, performance: performance, graphics: graphics)
         }
-        if chip.contains("Apple M3") {
+        if matchesChipGeneration(chip, "Apple M3") {
             let efficiency = ["Te05", "Te0L", "Te0P", "Te0S"]
             let performance = [
                 "Tf04", "Tf09", "Tf0A", "Tf0B", "Tf0D", "Tf0E",
@@ -323,13 +343,13 @@ public enum SamplingCatalog {
             let graphics = ["Tf14", "Tf18", "Tf19", "Tf1A", "Tf24", "Tf28", "Tf29", "Tf2A"]
             return buildCatalog(efficiency: efficiency, performance: performance, graphics: graphics)
         }
-        if chip.contains("Apple M2") {
+        if matchesChipGeneration(chip, "Apple M2") {
             let efficiency = ["Tp1h", "Tp1t", "Tp1p", "Tp1l"]
             let performance = ["Tp01", "Tp05", "Tp09", "Tp0D", "Tp0X", "Tp0b", "Tp0f", "Tp0j"]
             let graphics = ["Tg0f", "Tg0j"]
             return buildCatalog(efficiency: efficiency, performance: performance, graphics: graphics)
         }
-        if chip.contains("Apple M1") {
+        if matchesChipGeneration(chip, "Apple M1") {
             let efficiency = ["Tp09", "Tp0T"]
             let performance = ["Tp01", "Tp05", "Tp0D", "Tp0H", "Tp0L", "Tp0P", "Tp0X", "Tp0b"]
             let graphics = ["Tg05", "Tg0D", "Tg0L", "Tg0T"]
@@ -367,18 +387,60 @@ public enum SamplingCatalog {
     }
 
     public static func sanitizeName(_ raw: String, maxLength: Int = 64) -> String {
-        let cleaned = raw.unicodeScalars.map { scalar -> Character in
-            let v = scalar.value
-            if v < 0x20 || v == 0x7F { return " " }
-            return Character(scalar)
+        let limit = max(1, maxLength)
+        // Zero-allocation fast path for clean single-spaced printable ASCII within limit.
+        let utf8 = raw.utf8
+        if !utf8.isEmpty && utf8.count <= limit {
+            var clean = true
+            var prevSpace = true // rejects leading space
+            var lastByte: UInt8 = 0
+            for b in utf8 {
+                if b == 0x20 {
+                    if prevSpace { clean = false; break }
+                    prevSpace = true
+                } else if b >= 0x21 && b <= 0x7E {
+                    prevSpace = false
+                } else {
+                    clean = false
+                    break
+                }
+                lastByte = b
+            }
+            if clean && lastByte != 0x20 {
+                return raw
+            }
         }
-        let collapsed = String(cleaned)
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(min(utf8.count, limit))
+        var pendingSpace = false
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            // Drop BiDi overrides/isolates and invisible zero-width format characters.
+            if v == 0x00AD || v == 0x061C
+                || (v >= 0x200B && v <= 0x200F)
+                || (v >= 0x202A && v <= 0x202E)
+                || v == 0x2060
+                || (v >= 0x2066 && v <= 0x2069)
+                || v == 0xFEFF {
+                continue
+            }
+            if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F)
+                || v == 0x2028 || v == 0x2029 || scalar.properties.isWhitespace {
+                if !scalars.isEmpty { pendingSpace = true }
+                continue
+            }
+            if pendingSpace {
+                scalars.append(" ")
+                pendingSpace = false
+            }
+            scalars.append(scalar)
+        }
+        let collapsed = String(scalars)
         guard !collapsed.isEmpty else { return "Unknown" }
-        if collapsed.count <= maxLength { return collapsed }
-        return String(collapsed.prefix(maxLength - 1)) + "…"
+        if collapsed.count <= limit { return collapsed }
+        if limit == 1 { return "…" }
+        return String(collapsed.prefix(limit - 1)) + "…"
     }
 
     public static func cpuTime(_ value: String) -> UInt64? {
@@ -516,12 +578,12 @@ public enum SamplingCatalog {
     public static func applicationPath(for executable: String) -> String? {
         guard executable.hasPrefix("/") else { return nil }
         let parts = executable.split(separator: "/")
-        guard let index = parts.firstIndex(where: { $0.hasSuffix(".app") }) else { return nil }
+        guard let index = parts.firstIndex(where: { $0.count > 4 && $0.hasSuffix(".app") }) else { return nil }
         return "/" + parts[...index].joined(separator: "/")
     }
 
     public static func isSystemDaemon(executable: String, pid: Int32) -> Bool {
-        if pid == 0 { return true }
+        if pid == 0 || pid == 1 { return true }
         guard applicationPath(for: executable) == nil else { return false }
         return executable.hasPrefix("/System/")
             || executable.hasPrefix("/usr/libexec/")
@@ -530,7 +592,15 @@ public enum SamplingCatalog {
     }
 
     public static func mean(_ values: [Double]) -> Double? {
-        values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
+        var sum = 0.0
+        var count = 0
+        for v in values where v.isFinite {
+            sum += v
+            count += 1
+        }
+        guard count > 0 else { return nil }
+        let avg = sum / Double(count)
+        return avg.isFinite ? avg : nil
     }
 
     public static func explain(
@@ -544,14 +614,19 @@ public enum SamplingCatalog {
         guard processesAvailable else { return "Process readings unavailable. Heat sources are unknown." }
         guard evidenceSeconds >= Snapshot.warmUpSeconds else { return "Collecting CPU activity. Wait about 15 seconds." }
         var parts: [String] = []
-        let active = apps.filter { $0.averageCPU >= ThermalAssessment.notableCPU && $0.name != "kernel_task" }.prefix(2)
+        let active = apps.lazy.filter {
+            $0.averageCPU.isFinite && $0.averageCPU >= ThermalAssessment.notableCPU
+                && $0.averageCPU < Double(Int.max) && $0.name != "kernel_task"
+        }.prefix(2)
         if !active.isEmpty {
             parts.append("Likely CPU contributors: " + active.map {
                 "\($0.name) (\(Int($0.averageCPU.rounded()))% average)"
             }.joined(separator: ", ") + ".")
         }
-        if let gpuUsage, gpuUsage >= 30 {
-            let gpuActive = apps.filter { $0.gpuPercent >= 10 && $0.name != "kernel_task" }
+        if let gpuUsage, gpuUsage.isFinite, gpuUsage >= 30 {
+            let gpuActive = apps.filter {
+                $0.gpuPercent.isFinite && $0.gpuPercent >= 10 && $0.gpuPercent < Double(Int.max) && $0.name != "kernel_task"
+            }
                 .sorted { $0.gpuPercent > $1.gpuPercent }
                 .prefix(2)
             if !gpuActive.isEmpty {
@@ -568,7 +643,7 @@ public enum SamplingCatalog {
                          ? "No sustained high CPU use. Brief tasks, graphics, or airflow may add heat."
                          : "No sustained high CPU use found. Unread processes may add heat.")
         }
-        if apps.contains(where: { $0.name == "kernel_task" && $0.averageCPU >= ThermalAssessment.notableCPU }) {
+        if apps.contains(where: { $0.name == "kernel_task" && $0.averageCPU.isFinite && $0.averageCPU >= ThermalAssessment.notableCPU }) {
             parts.append("kernel_task may reflect heat management, not the cause.")
         }
         return parts.joined(separator: " ")
@@ -578,6 +653,11 @@ public enum SamplingCatalog {
 /// Deep sampling module owning SMC reconnects, static fan caching, identity eviction, ps parsing,
 /// 30-second rolling accumulation, tree attribution, orphan detection, and unified Snapshot assembly.
 public final class SamplingEngine {
+    private enum ProcessKey: Hashable {
+        case native(pid: Int32, birthNS: UInt64)
+        case ps(String)
+    }
+
     private struct ProcessIdentity {
         let name: String
         let app: String
@@ -589,7 +669,7 @@ public final class SamplingEngine {
     }
 
     private struct ProcessCounter {
-        let identity: String
+        let identity: ProcessKey
         let pid: Int32
         let name: String
         let app: String
@@ -643,18 +723,18 @@ public final class SamplingEngine {
     private var cachedFanMax: Double = .nan
 
     // Per-sample evicted process identity cache.
-    private var identities: [String: ProcessIdentity] = [:]
-    private var seenIdentities: [String: ProcessIdentity] = [:]
+    private var identities: [ProcessKey: ProcessIdentity] = [:]
+    private var seenIdentities: [ProcessKey: ProcessIdentity] = [:]
 
     // Rolling 30-second accumulator state.
-    private var previous: [String: ProcessCounter] = [:]
+    private var previous: [ProcessKey: ProcessCounter] = [:]
     private var previousAwake: Double?
     private var previousContinuous: Double?
     private var intervals: [ProcessInterval] = []
     private var lastProcessRows: [ActiveProcessRow] = []
     private var lastSampleSeconds: Double = 0
     private var knownSystemApps: Set<String> = ["kernel_task"]
-    private var processBurnSeconds: [String: Double] = [:]
+    private var processBurnSeconds: [ProcessKey: Double] = [:]
     private var appBurnSeconds: [String: Double] = [:]
     private var treeBurnSeconds: [String: Double] = [:]
     private var agentBurnSeconds: [String: Double] = [:]
@@ -674,6 +754,7 @@ public final class SamplingEngine {
 
     public func reset() {
         resetAccumulator()
+        recentCPUHistory.removeAll()
         identities.removeAll()
         seenIdentities.removeAll()
         staticFanLoaded = false
@@ -697,19 +778,43 @@ public final class SamplingEngine {
         let memStats = hardware.readMemoryStats()
         let thermalState = hardware.readThermalPressure()
         let clockMHz = hardware.readCPUClockMHz()
-        let clockGHz = clockMHz >= 100 && clockMHz <= 10_000 ? (clockMHz / 10).rounded() / 100 : nil
+        let clockGHz = clockMHz.isFinite && clockMHz >= 100 && clockMHz <= 10_000
+            ? (clockMHz / 10).rounded() / 100 : nil
 
-        let cpuValues = sensors.filter { $0.group == "CPU" }.map(\.value)
-        let gpuValues = sensors.filter { $0.group == "GPU" }.map(\.value)
-        let cpuMean = SamplingCatalog.mean(cpuValues)
-        let gpuMean = SamplingCatalog.mean(gpuValues)
+        var cpuSum = 0.0
+        var cpuCount = 0
+        var cpuPeak: Double?
+        var gpuSum = 0.0
+        var gpuCount = 0
+        var batteryTemp: Double?
+        for sensor in sensors {
+            switch sensor.group {
+            case "CPU":
+                cpuSum += sensor.value
+                cpuCount += 1
+                if let currentPeak = cpuPeak {
+                    if sensor.value > currentPeak { cpuPeak = sensor.value }
+                } else {
+                    cpuPeak = sensor.value
+                }
+            case "GPU":
+                gpuSum += sensor.value
+                gpuCount += 1
+            case "Battery":
+                if batteryTemp == nil { batteryTemp = sensor.value }
+            default:
+                break
+            }
+        }
+        let cpuMean = cpuCount > 0 ? cpuSum / Double(cpuCount) : nil
+        let gpuMean = gpuCount > 0 ? gpuSum / Double(gpuCount) : nil
 
         let fanRPM = fanReadings.filter { $0.isFinite && $0 >= 0 && $0 <= 20000 }.max()
         let fanCount = cachedFanCount.isFinite && cachedFanCount >= 0 && cachedFanCount <= 8
             ? Int(cachedFanCount.rounded()) : nil
         let fanMax = cachedFanMax.isFinite && cachedFanMax >= 1000 && cachedFanMax <= 20000
             ? cachedFanMax : nil
-        let fanMin = cachedFanMin.isFinite && cachedFanMin >= 0
+        let fanMin = cachedFanMin.isFinite && cachedFanMin >= 0 && cachedFanMin <= 20000
             && (fanMax == nil || cachedFanMin < fanMax!)
             ? cachedFanMin : nil
         let validGPU = gpuRaw.isFinite && gpuRaw >= 0 && gpuRaw <= 100 ? gpuRaw : nil
@@ -719,19 +824,32 @@ public final class SamplingEngine {
             ? (powerInfo.powerWatts * 10).rounded() / 10 : nil
 
         // Update 60-second recent history on BOTH full and sensor-only reads (tolerating minor NTP steps).
+        let point = HistoryPoint(date: sensorDate, cpu: cpuMean, gpu: gpuMean)
         if let lastPoint = recentCPUHistory.last {
             let delta = sensorDate.timeIntervalSince(lastPoint.date)
             if delta > 30 || delta < -5 {
                 recentCPUHistory.removeAll()
+                recentCPUHistory.append(point)
+            } else if delta < 0 {
+                recentCPUHistory.removeAll { $0.date >= sensorDate }
+                recentCPUHistory.append(point)
+            } else if delta == 0 {
+                recentCPUHistory[recentCPUHistory.count - 1] = point
+            } else {
+                recentCPUHistory.append(point)
             }
+        } else {
+            recentCPUHistory.append(point)
         }
-        recentCPUHistory.append(HistoryPoint(date: sensorDate, cpu: cpuMean, gpu: gpuMean))
         recentCPUHistory.removeAll { sensorDate.timeIntervalSince($0.date) > 75 }
+        if recentCPUHistory.count > 150 {
+            recentCPUHistory.removeFirst(recentCPUHistory.count - 150)
+        }
         let cpuTrend = ThermalAssessment.trendSlopePerMinute(history: recentCPUHistory, windowSeconds: 60)
 
         if !includeProcesses {
             let notice: String?
-            if cpuValues.isEmpty { notice = "CPU temperature unavailable." }
+            if cpuCount == 0 { notice = "CPU temperature unavailable." }
             else if !SamplingCatalog.isSupportedChip(chip) { notice = "Limited sensor support on this chip." }
             else { notice = nil }
             let snapshot = Snapshot(
@@ -739,9 +857,9 @@ public final class SamplingEngine {
                 chip: chip,
                 sensors: sensors,
                 cpuTemperature: cpuMean,
-                cpuPeak: cpuValues.max(),
+                cpuPeak: cpuPeak,
                 gpuTemperature: gpuMean,
-                batteryTemperature: sensors.first { $0.group == "Battery" }?.value,
+                batteryTemperature: batteryTemp,
                 fanRPM: fanRPM,
                 fanCount: fanCount,
                 fanMinimum: fanMin,
@@ -777,15 +895,15 @@ public final class SamplingEngine {
             date: sensorDate,
             sensors: sensors,
             cpuMean: cpuMean,
-            cpuPeak: cpuValues.max(),
+            cpuPeak: cpuPeak,
             gpuMean: gpuMean,
+            batteryTemp: batteryTemp,
             fanRPM: fanRPM,
             fanCount: fanCount,
             fanMin: fanMin,
             fanMax: fanMax,
             validGPU: validGPU,
             charging: charging,
-            chargingRaw: powerInfo.charging,
             powerWatts: powerWatts,
             memPressure: memPressure,
             memStats: memStats,
@@ -801,18 +919,24 @@ public final class SamplingEngine {
 
     // MARK: Hardware SMC & Fan Handling
 
+    private func resetFanCache() {
+        staticFanLoaded = false
+        fanProbeAttempts = 0
+        cachedFanCount = .nan
+        cachedFanMin = .nan
+        cachedFanMax = .nan
+    }
+
     private func readValidSensorsWithReconnect() -> [SensorReading] {
         let wasOpen = hardware.isSMCOpen
         if !wasOpen {
             _ = hardware.openSMC()
-            staticFanLoaded = false
-            fanProbeAttempts = 0
+            resetFanCache()
         }
         var sensors = readValidCatalog()
         if wasOpen && sensors.isEmpty {
             hardware.closeSMC()
-            staticFanLoaded = false
-            fanProbeAttempts = 0
+            resetFanCache()
             if hardware.openSMC() {
                 sensors = readValidCatalog()
             }
@@ -833,11 +957,14 @@ public final class SamplingEngine {
         fanProbeAttempts += 1
         let count = hardware.readSMC("FNum")
         if count.isFinite && count >= 0 && count <= 8 {
-            cachedFanCount = count
-            if count > 0 {
-                let mins = ["F0Mn", "F1Mn"].map(hardware.readSMC)
+            let roundedCount = Int(count.rounded())
+            cachedFanCount = Double(roundedCount)
+            if roundedCount > 0 {
+                let minKeys = roundedCount == 1 ? ["F0Mn"] : ["F0Mn", "F1Mn"]
+                let maxKeys = roundedCount == 1 ? ["F0Mx"] : ["F0Mx", "F1Mx"]
+                let mins = minKeys.map(hardware.readSMC)
                     .filter { $0.isFinite && $0 >= 0 && $0 <= 20000 }
-                let maxs = ["F0Mx", "F1Mx"].map(hardware.readSMC)
+                let maxs = maxKeys.map(hardware.readSMC)
                     .filter { $0.isFinite && $0 >= 1000 && $0 <= 20000 }
                 cachedFanMin = mins.min() ?? .nan
                 cachedFanMax = maxs.max() ?? .nan
@@ -853,7 +980,11 @@ public final class SamplingEngine {
     }
 
     private func readFanSpeeds() -> [Double] {
+        guard hardware.isSMCOpen else { return [] }
         if staticFanLoaded && cachedFanCount == 0 { return [] }
+        if staticFanLoaded && cachedFanCount == 1 {
+            return [hardware.readSMC("F0Ac")]
+        }
         return ["F0Ac", "F1Ac"].map(hardware.readSMC)
     }
 
@@ -861,18 +992,38 @@ public final class SamplingEngine {
 
     private func readProcesses(includeSystemFallback: Bool) -> (counters: [ProcessCounter]?, complete: Bool) {
         seenIdentities.removeAll(keepingCapacity: true)
-        defer { swap(&identities, &seenIdentities) }
         let native = nativeProcesses()
         guard includeSystemFallback else {
+            if native != nil {
+                swap(&identities, &seenIdentities)
+            }
             return (native, false)
         }
-        let fallback = systemProcesses(excluding: Set((native ?? []).map(\.pid)))
+        var nativePIDs = Set<Int32>()
+        if let native {
+            nativePIDs.reserveCapacity(native.count)
+            for item in native { nativePIDs.insert(item.pid) }
+        }
+        let fallback = systemProcesses(excluding: nativePIDs)
         guard native != nil || fallback != nil else { return (nil, false) }
+        if native != nil && fallback != nil {
+            swap(&identities, &seenIdentities)
+        } else if native != nil {
+            for (k, v) in identities where seenIdentities[k] == nil {
+                if case .ps = k { seenIdentities[k] = v }
+            }
+            swap(&identities, &seenIdentities)
+        } else {
+            for (k, v) in identities where seenIdentities[k] == nil {
+                if case .native = k { seenIdentities[k] = v }
+            }
+            swap(&identities, &seenIdentities)
+        }
         return ((native ?? []) + (fallback ?? []), native != nil && fallback != nil)
     }
 
     /// Exec and script titles keep the PID and birth time, so a new image tag forces a fresh lookup.
-    private func resolveIdentity(_ key: String, pid: Int32, imageTag: UInt64 = 0) -> ProcessIdentity {
+    private func resolveIdentity(_ key: ProcessKey, pid: Int32, imageTag: UInt64 = 0) -> ProcessIdentity {
         if let known = identities[key] ?? seenIdentities[key], known.imageTag == imageTag {
             seenIdentities[key] = known
             return known
@@ -880,24 +1031,36 @@ public final class SamplingEngine {
         let path = hardware.readProcessPath(pid: pid)
         let parts = path.split(separator: "/")
         let rawName = pid == 0 ? "kernel_task" : parts.last.map(String.init) ?? "Process \(pid)"
-        let rawApp = parts.first { $0.hasSuffix(".app") }.map { String($0.dropLast(4)) } ?? rawName
+        let appIndex = path.hasPrefix("/") ? parts.firstIndex(where: { $0.count > 4 && $0.hasSuffix(".app") }) : nil
+        let rawApp = pid == 0 ? "kernel_task" : (appIndex.map { String(parts[$0].dropLast(4)) } ?? rawName)
         let sanitizedName = SamplingCatalog.sanitizeName(rawName)
         let sanitizedApp = SamplingCatalog.sanitizeName(rawApp)
-        let appPath = SamplingCatalog.applicationPath(for: path)
+        let appPath = appIndex.map { "/" + parts[...$0].joined(separator: "/") }
         let execPath = path.isEmpty ? nil : path
+        let isSystem = SamplingCatalog.isSystemDaemon(executable: path, pid: pid)
+        let directMatch: AgentMatch?
+        if pid > 1 && !isSystem {
+            let lowerName = sanitizedName.lowercased()
+            let isSharedRuntime = lowerName == "node" || lowerName == "bun"
+                || lowerName == "deno" || lowerName.hasPrefix("python")
+            let title = (isSharedRuntime && !path.isEmpty) ? hardware.readProcessTitle(pid: pid) : ""
+            directMatch = AgentCatalog.match(
+                name: sanitizedName,
+                app: sanitizedApp,
+                executablePath: execPath,
+                applicationPath: appPath,
+                title: title
+            )
+        } else {
+            directMatch = nil
+        }
         let resolved = ProcessIdentity(
             name: sanitizedName,
             app: sanitizedApp,
             applicationPath: appPath,
             executablePath: execPath,
-            isSystem: SamplingCatalog.isSystemDaemon(executable: path, pid: pid),
-            directAgentMatch: pid > 1 ? AgentCatalog.match(
-                name: sanitizedName,
-                app: sanitizedApp,
-                executablePath: execPath,
-                applicationPath: appPath,
-                title: hardware.readProcessTitle(pid: pid)
-            ) : nil,
+            isSystem: isSystem,
+            directAgentMatch: directMatch,
             imageTag: imageTag
         )
         // Transient empty path lookups are retried on the next sample.
@@ -910,7 +1073,7 @@ public final class SamplingEngine {
     private func nativeProcesses() -> [ProcessCounter]? {
         guard let entries = hardware.readNativeProcesses() else { return nil }
         return entries.map { entry in
-            let key = "\(entry.pid):\(entry.birthNS)"
+            let key = ProcessKey.native(pid: entry.pid, birthNS: entry.birthNS)
             let known = resolveIdentity(key, pid: entry.pid, imageTag: entry.imageTag)
             return ProcessCounter(
                 identity: key,
@@ -1033,7 +1196,7 @@ public final class SamplingEngine {
                 let l5 = f5End - f5Start
                 let l6 = f6End - f6Start
                 let totalLen = 3 + pidDigitsLen + 1 + l2 + 1 + l3 + 1 + l4 + 1 + l5 + 1 + l6
-                let key = String(unsafeUninitializedCapacity: totalLen) { out in
+                let rawKey = String(unsafeUninitializedCapacity: totalLen) { out in
                     var w = 0
                     out[w] = 0x70; w += 1 // 'p'
                     out[w] = 0x73; w += 1 // 's'
@@ -1051,6 +1214,7 @@ public final class SamplingEngine {
                     for k in 0..<l6 { out[w] = bytes[f6Start + k]; w += 1 }
                     return w
                 }
+                let key = ProcessKey.ps(rawKey)
                 let known = resolveIdentity(key, pid: pid)
                 results.append(ProcessCounter(
                     identity: key,
@@ -1092,21 +1256,37 @@ public final class SamplingEngine {
         counts: [String: Int],
         allSystem: [String: Bool]
     ) -> [MemoryLeader] {
-        bytes
-            .filter { $0.value > 0 }
-            .map { name, total in
-                MemoryLeader(
-                    name: name,
-                    memoryMB: (Double(total) / 1_048_576 * 10).rounded() / 10,
-                    processCount: counts[name] ?? 0,
-                    isSystem: allSystem[name] ?? false
-                )
+        var top: [MemoryLeader] = []
+        top.reserveCapacity(memoryLeaderLimit + 1)
+        for (name, total) in bytes where total > 0 {
+            let candidate = MemoryLeader(
+                name: name,
+                memoryMB: (Double(total) / 1_048_576 * 10).rounded() / 10,
+                processCount: counts[name] ?? 0,
+                isSystem: allSystem[name] ?? false
+            )
+            var idx = top.count
+            while idx > 0 {
+                let prev = top[idx - 1]
+                let better = candidate.memoryMB != prev.memoryMB
+                    ? candidate.memoryMB > prev.memoryMB
+                    : candidate.name < prev.name
+                if !better { break }
+                idx -= 1
             }
-            .sorted { lhs, rhs in
-                lhs.memoryMB != rhs.memoryMB ? lhs.memoryMB > rhs.memoryMB : lhs.name < rhs.name
+            if idx < memoryLeaderLimit {
+                top.insert(candidate, at: idx)
+                if top.count > memoryLeaderLimit {
+                    top.removeLast()
+                }
             }
-            .prefix(memoryLeaderLimit)
-            .map { $0 }
+        }
+        return top
+    }
+
+    private static func addSat(_ a: UInt64, _ b: UInt64) -> UInt64 {
+        let (sum, overflow) = a.addingReportingOverflow(b)
+        return overflow ? UInt64.max : sum
     }
 
     private func resetAccumulator() {
@@ -1121,12 +1301,12 @@ public final class SamplingEngine {
         appBurnSeconds.removeAll()
         treeBurnSeconds.removeAll()
         agentBurnSeconds.removeAll()
-        recentCPUHistory.removeAll()
     }
 
     private func resolveTreeOwner(
         for counter: ProcessCounter,
-        byPID: [Int32: ProcessCounter]
+        byPID: [Int32: ProcessCounter],
+        visited: inout [Int32]
     ) -> (app: String, applicationPath: String?) {
         if let appPath = counter.applicationPath {
             return (counter.app, appPath)
@@ -1134,11 +1314,13 @@ public final class SamplingEngine {
         if counter.isSystem || counter.pid <= 1 {
             return (counter.app, nil)
         }
+        visited.removeAll(keepingCapacity: true)
+        visited.append(counter.pid)
         var currentPID = counter.ppid
-        var visited = Set<Int32>([counter.pid])
         for _ in 0..<16 {
-            guard currentPID > 1, visited.insert(currentPID).inserted,
+            guard currentPID > 1, !visited.contains(currentPID),
                   let parent = byPID[currentPID] else { break }
+            visited.append(currentPID)
             if let appPath = parent.applicationPath {
                 return (parent.app, appPath)
             }
@@ -1151,17 +1333,20 @@ public final class SamplingEngine {
     /// a terminal or IDE are attributed separately alongside all of their spawned child workers.
     private func resolveAgentOwner(
         for counter: ProcessCounter,
-        byPID: [Int32: ProcessCounter]
+        byPID: [Int32: ProcessCounter],
+        visited: inout [Int32]
     ) -> (match: AgentMatch, root: ProcessCounter, applicationPath: String?)? {
         guard !counter.isSystem, counter.pid > 1 else { return nil }
+        visited.removeAll(keepingCapacity: true)
+        visited.append(counter.pid)
         if let direct = counter.directAgentMatch {
             // If an ancestor shares the exact same agent identity, walk up to its shallowest root.
             var root = counter
             var currentPID = counter.ppid
-            var visited = Set<Int32>([counter.pid])
             for _ in 0..<16 {
-                guard currentPID > 1, visited.insert(currentPID).inserted,
+                guard currentPID > 1, !visited.contains(currentPID),
                       let parent = byPID[currentPID] else { break }
+                visited.append(currentPID)
                 if let parentMatch = parent.directAgentMatch, parentMatch.id == direct.id {
                     root = parent
                     currentPID = parent.ppid
@@ -1173,16 +1358,17 @@ public final class SamplingEngine {
         }
 
         var currentPID = counter.ppid
-        var visited = Set<Int32>([counter.pid])
         for _ in 0..<16 {
-            guard currentPID > 1, visited.insert(currentPID).inserted,
+            guard currentPID > 1, !visited.contains(currentPID),
                   let parent = byPID[currentPID] else { break }
+            visited.append(currentPID)
             if let match = parent.directAgentMatch {
                 var root = parent
                 var upPID = parent.ppid
                 for _ in 0..<8 {
-                    guard upPID > 1, visited.insert(upPID).inserted,
+                    guard upPID > 1, !visited.contains(upPID),
                           let higher = byPID[upPID] else { break }
+                    visited.append(upPID)
                     if let higherMatch = higher.directAgentMatch, higherMatch.id == match.id {
                         root = higher
                         upPID = higher.ppid
@@ -1203,13 +1389,13 @@ public final class SamplingEngine {
         cpuMean: Double?,
         cpuPeak: Double?,
         gpuMean: Double?,
+        batteryTemp: Double?,
         fanRPM: Double?,
         fanCount: Int?,
         fanMin: Double?,
         fanMax: Double?,
         validGPU: Double?,
         charging: Bool?,
-        chargingRaw: Int32,
         powerWatts: Double?,
         memPressure: MemoryPressure,
         memStats: MemoryStats,
@@ -1221,11 +1407,14 @@ public final class SamplingEngine {
         awakeUptime: Double,
         continuousUptime: Double
     ) -> SampleObservation {
-        var current: [String: ProcessCounter] = [:]
+        var current: [ProcessKey: ProcessCounter] = [:]
         var uniqueCounters: [ProcessCounter] = []
         var byPID: [Int32: ProcessCounter] = [:]
         if let counters {
             var seenPIDs = Set<Int32>()
+            seenPIDs.reserveCapacity(counters.count)
+            current.reserveCapacity(counters.count)
+            byPID.reserveCapacity(counters.count)
             uniqueCounters.reserveCapacity(counters.count)
             for counter in counters {
                 guard counter.pid >= 0,
@@ -1246,13 +1435,15 @@ public final class SamplingEngine {
         var agentRootsByID: [String: [Int32: ProcessCounter]] = [:]
         if !uniqueCounters.isEmpty {
             treeAppByPID.reserveCapacity(uniqueCounters.count)
+            var visited: [Int32] = []
+            visited.reserveCapacity(24)
             for counter in uniqueCounters {
-                let resolved = resolveTreeOwner(for: counter, byPID: byPID)
+                let resolved = resolveTreeOwner(for: counter, byPID: byPID, visited: &visited)
                 treeAppByPID[counter.pid] = resolved.app
                 if let path = resolved.applicationPath {
                     treePathByApp[resolved.app, default: []].insert(path)
                 }
-                if let agent = resolveAgentOwner(for: counter, byPID: byPID) {
+                if let agent = resolveAgentOwner(for: counter, byPID: byPID, visited: &visited) {
                     agentByPID[counter.pid] = agent.match
                     agentRootByPID[counter.pid] = agent.root
                     agentMatchesByID[agent.match.id] = agent.match
@@ -1265,17 +1456,19 @@ public final class SamplingEngine {
         }
 
         if counters != nil {
-            if let prevAwake = previousAwake, let prevCont = previousContinuous {
+            let finiteClocks = awakeUptime.isFinite && continuousUptime.isFinite
+            if finiteClocks, let prevAwake = previousAwake, let prevCont = previousContinuous {
                 let awakeElapsed = awakeUptime - prevAwake
                 let continuousElapsed = continuousUptime - prevCont
-                let clockSkewed = awakeElapsed < 0 || continuousElapsed < 0
+                let clockSkewed = !awakeElapsed.isFinite || !continuousElapsed.isFinite
+                    || awakeElapsed < 0 || continuousElapsed < 0
                     || abs(continuousElapsed - awakeElapsed) > 1.0
                 if !clockSkewed && continuousElapsed >= 0.5 && continuousElapsed <= 25 && awakeElapsed >= 0.5 {
                     var cpuSeconds: [String: Double] = [:]
                     var treeCPUSeconds: [String: Double] = [:]
                     var agentCPUSeconds: [String: Double] = [:]
                     var rows: [ActiveProcessRow] = []
-                    var nextProcessBurn: [String: Double] = [:]
+                    var nextProcessBurn: [ProcessKey: Double] = [:]
                     var appNowCPU: [String: Double] = [:]
                     var treeNowCPU: [String: Double] = [:]
                     var agentNowCPU: [String: Double] = [:]
@@ -1289,7 +1482,8 @@ public final class SamplingEngine {
                         let diskMBPerSec: Double
                         let diskReadMBPerSec: Double
                         let diskWriteMBPerSec: Double
-                        if let old = previous[counter.identity], counter.cpuNS >= old.cpuNS {
+                        if let old = previous[counter.identity] {
+                            guard counter.cpuNS >= old.cpuNS else { continue }
                             seconds = Double(counter.cpuNS - old.cpuNS) / 1_000_000_000
                             let sysDelta = counter.systemCPUNS >= old.systemCPUNS ? counter.systemCPUNS - old.systemCPUNS : 0
                             sysSeconds = Double(sysDelta) / 1_000_000_000
@@ -1305,7 +1499,7 @@ public final class SamplingEngine {
                             diskReadMBPerSec = (Double(readDelta) / 1_048_576.0) / awakeElapsed
                             let writeDelta = counter.diskWriteBytes >= old.diskWriteBytes ? counter.diskWriteBytes - old.diskWriteBytes : 0
                             diskWriteMBPerSec = (Double(writeDelta) / 1_048_576.0) / awakeElapsed
-                        } else if let birth = counter.bornUptime, birth >= prevAwake, birth <= awakeUptime {
+                        } else if let birth = counter.bornUptime, birth.isFinite, birth >= prevAwake, birth <= awakeUptime {
                             seconds = Double(counter.cpuNS) / 1_000_000_000
                             sysSeconds = Double(counter.systemCPUNS) / 1_000_000_000
                             gpuSeconds = Double(counter.gpuNS) / 1_000_000_000
@@ -1457,9 +1651,33 @@ public final class SamplingEngine {
                     // Sub-0.5s burst refresh: preserve baseline while syncing live liveness and paused state.
                     var existingPIDs = Set<Int32>()
                     lastProcessRows = lastProcessRows.compactMap { row in
-                        guard let live = byPID[row.reading.pid] else { return nil }
+                        guard let live = byPID[row.reading.pid],
+                              row.control.bsdBirth == 0 || live.bsdBirth == row.control.bsdBirth else {
+                            return nil
+                        }
                         existingPIDs.insert(row.reading.pid)
                         var updated = row
+                        if live.isStopped && updated.reading.isOrphaned {
+                            let r = updated.reading
+                            updated.reading = ProcessReading(
+                                pid: r.pid,
+                                name: r.name,
+                                app: r.app,
+                                cpu: r.cpu,
+                                treeApp: r.treeApp,
+                                memoryMB: r.memoryMB,
+                                diskMBPerSec: r.diskMBPerSec,
+                                burnSeconds: r.burnSeconds,
+                                gpuPercent: r.gpuPercent,
+                                hasGPUClient: r.hasGPUClient,
+                                systemCPUPercent: r.systemCPUPercent,
+                                wakeupsPerSec: r.wakeupsPerSec,
+                                pageinsPerSec: r.pageinsPerSec,
+                                diskReadMBPerSec: r.diskReadMBPerSec,
+                                diskWriteMBPerSec: r.diskWriteMBPerSec,
+                                isOrphaned: false
+                            )
+                        }
                         updated.control = ProcessControl(
                             ppid: live.ppid,
                             bsdBirth: live.bsdBirth,
@@ -1494,9 +1712,13 @@ public final class SamplingEngine {
                 }
             } else {
                 intervals.removeAll()
+                processBurnSeconds.removeAll()
+                appBurnSeconds.removeAll()
+                treeBurnSeconds.removeAll()
+                agentBurnSeconds.removeAll()
                 previous = current
-                previousAwake = awakeUptime
-                previousContinuous = continuousUptime
+                previousAwake = finiteClocks ? awakeUptime : nil
+                previousContinuous = finiteClocks ? continuousUptime : nil
                 lastProcessRows.removeAll()
                 lastSampleSeconds = 0
             }
@@ -1548,7 +1770,9 @@ public final class SamplingEngine {
         var agentRootCPU: [String: [Int32: Double]] = [:]
 
         var activeByPID: [Int32: ProcessReading] = [:]
+        activeByPID.reserveCapacity(activeRows.count)
         var pidControls: [Int32: ProcessControl] = [:]
+        pidControls.reserveCapacity(activeRows.count)
         var nonSystemSeen: Set<String> = []
         var systemSeen: Set<String> = []
 
@@ -1604,9 +1828,9 @@ public final class SamplingEngine {
 
         var appFallbackCounter: [String: ProcessCounter] = [:]
         var treeFallbackCounter: [String: ProcessCounter] = [:]
-        for counter in current.values {
+        for counter in uniqueCounters {
             appCounts[counter.app, default: 0] += 1
-            appMemoryBytes[counter.app, default: 0] += counter.memoryBytes
+            appMemoryBytes[counter.app] = Self.addSat(appMemoryBytes[counter.app] ?? 0, counter.memoryBytes)
             if let path = counter.applicationPath { appPaths[counter.app, default: []].insert(path) }
             if counter.isSystem && counter.applicationPath == nil {
                 systemSeen.insert(counter.app)
@@ -1625,7 +1849,7 @@ public final class SamplingEngine {
             }
             let owner = treeAppByPID[counter.pid] ?? counter.app
             treeCounts[owner, default: 0] += 1
-            treeMemoryBytes[owner, default: 0] += counter.memoryBytes
+            treeMemoryBytes[owner] = Self.addSat(treeMemoryBytes[owner] ?? 0, counter.memoryBytes)
             treeAllSystem[owner] = (treeAllSystem[owner] ?? true) && counter.isSystem
             if counter.isOwnUser && !counter.isSystem {
                 if let existing = treeFallbackCounter[owner] {
@@ -1639,14 +1863,14 @@ public final class SamplingEngine {
             }
             if let agent = agentByPID[counter.pid] {
                 agentCounts[agent.id, default: 0] += 1
-                agentMemoryBytes[agent.id, default: 0] += counter.memoryBytes
+                agentMemoryBytes[agent.id] = Self.addSat(agentMemoryBytes[agent.id] ?? 0, counter.memoryBytes)
                 if let root = agentRootByPID[counter.pid], counter.pid != root.pid, counter.memoryBytes >= 20 * 1_048_576 {
                     agentWorkerScore[agent.id, default: [:]][counter.name, default: 0] += 0.05
                 }
             }
         }
 
-        var activeAppNames = Set(current.values.map(\.app))
+        var activeAppNames = systemSeen.union(nonSystemSeen)
         for interval in intervals {
             activeAppNames.formUnion(interval.cpuSeconds.keys)
             activeAppNames.formUnion(interval.treeCPUSeconds.keys)
@@ -1659,15 +1883,19 @@ public final class SamplingEngine {
         if evidenceSeconds > 0 {
             for interval in intervals {
                 for (app, seconds) in interval.cpuSeconds {
-                    appAverage[app, default: 0] += seconds / evidenceSeconds * 100
+                    appAverage[app, default: 0] += seconds
                 }
                 for (owner, seconds) in interval.treeCPUSeconds {
-                    treeAverage[owner, default: 0] += seconds / evidenceSeconds * 100
+                    treeAverage[owner, default: 0] += seconds
                 }
                 for (agentID, seconds) in interval.agentCPUSeconds {
-                    agentAverage[agentID, default: 0] += seconds / evidenceSeconds * 100
+                    agentAverage[agentID, default: 0] += seconds
                 }
             }
+            let pctScale = 100.0 / evidenceSeconds
+            for key in appAverage.keys { appAverage[key]! *= pctScale }
+            for key in treeAverage.keys { treeAverage[key]! *= pctScale }
+            for key in agentAverage.keys { agentAverage[key]! *= pctScale }
         }
 
         func buildGroup(
@@ -1689,7 +1917,7 @@ public final class SamplingEngine {
         ) -> ([Contributor], [String: ContributorControl]) {
             var list: [Contributor] = []
             var controls: [String: ContributorControl] = [:]
-            for app in Set(cpuMap.keys).union(avgMap.keys).union(gpuMap.keys) {
+            for app in Set(cpuMap.keys).union(avgMap.keys) {
                 let cpu = cpuMap[app] ?? 0
                 let avg = avgMap[app] ?? 0
                 let gpu = ((gpuMap[app] ?? 0) * 10).rounded() / 10
@@ -1736,7 +1964,11 @@ public final class SamplingEngine {
                 )
             }
             list.sort {
-                $0.averageCPU == $1.averageCPU ? $0.cpu > $1.cpu : $0.averageCPU > $1.averageCPU
+                if $0.averageCPU != $1.averageCPU { return $0.averageCPU > $1.averageCPU }
+                if $0.cpu != $1.cpu { return $0.cpu > $1.cpu }
+                if $0.gpuPercent != $1.gpuPercent { return $0.gpuPercent > $1.gpuPercent }
+                if $0.memoryMB != $1.memoryMB { return $0.memoryMB > $1.memoryMB }
+                return $0.name < $1.name
             }
             return (list, controls)
         }
@@ -1761,7 +1993,7 @@ public final class SamplingEngine {
             contributors.prefix(8).map(\.id) + treeContributors.prefix(8).map(\.id)
         )
         var countersByOwner: [String: [ProcessCounter]] = [:]
-        for counter in current.values {
+        for counter in uniqueCounters {
             if topWorkloadIDs.contains(counter.app) {
                 countersByOwner[counter.app, default: []].append(counter)
             }
@@ -1772,6 +2004,7 @@ public final class SamplingEngine {
         }
         var workloads: [String: ContributorWorkload] = [:]
         for (owner, members) in countersByOwner where !members.isEmpty {
+            let ownerLower = owner.lowercased()
             var bucketCount: [SubsystemRole: Int] = [:]
             var bucketCPU: [SubsystemRole: Double] = [:]
             var bucketGPU: [SubsystemRole: Double] = [:]
@@ -1789,14 +2022,14 @@ public final class SamplingEngine {
                 let hasGPU = member.hasGPUClient || (live?.hasGPUClient ?? false)
                 let role = SubsystemRole.classify(
                     processName: member.name,
-                    ownerName: owner,
+                    ownerLower: ownerLower,
                     hasGPUClient: hasGPU,
                     gpuPercent: gpu
                 )
                 bucketCount[role, default: 0] += 1
                 bucketCPU[role, default: 0] += cpu
                 bucketGPU[role, default: 0] += gpu
-                bucketMem[role, default: 0] += member.memoryBytes
+                bucketMem[role] = Self.addSat(bucketMem[role] ?? 0, member.memoryBytes)
                 bucketWakeups[role, default: 0] += wk
                 bucketDiskWrite[role, default: 0] += dw
                 let memMB = Int((Double(member.memoryBytes) / 1_048_576.0).rounded())
@@ -1828,14 +2061,16 @@ public final class SamplingEngine {
                 let lhsScore = lhs.cpu + lhs.gpuPercent * 2.0
                 let rhsScore = rhs.cpu + rhs.gpuPercent * 2.0
                 if lhsScore != rhsScore { return lhsScore > rhsScore }
-                return lhs.memoryMB > rhs.memoryMB
+                if lhs.memoryMB != rhs.memoryMB { return lhs.memoryMB > rhs.memoryMB }
+                return lhs.role.rawValue < rhs.role.rawValue
             }
 
             let topHelpers = helpers.sorted { lhs, rhs in
                 let lhsScore = lhs.cpu + lhs.gpuPercent * 2.0 + (lhs.hasGPUClient ? 5.0 : 0.0)
                 let rhsScore = rhs.cpu + rhs.gpuPercent * 2.0 + (rhs.hasGPUClient ? 5.0 : 0.0)
                 if lhsScore != rhsScore { return lhsScore > rhsScore }
-                return lhs.memoryMB > rhs.memoryMB
+                if lhs.memoryMB != rhs.memoryMB { return lhs.memoryMB > rhs.memoryMB }
+                return lhs.pid < rhs.pid
             }.prefix(4)
 
             workloads[owner] = ContributorWorkload(
@@ -1857,6 +2092,7 @@ public final class SamplingEngine {
             let rootList = Array(rootsMap.values)
             let rootScores = agentRootCPU[agentID] ?? [:]
             let primaryRoot = rootList.max { lhs, rhs in
+                if lhs.isOwnUser != rhs.isOwnUser { return !lhs.isOwnUser && rhs.isOwnUser }
                 let lhsCPU = rootScores[lhs.pid] ?? 0
                 let rhsCPU = rootScores[rhs.pid] ?? 0
                 if lhsCPU != rhsCPU { return lhsCPU < rhsCPU }
@@ -1912,15 +2148,18 @@ public final class SamplingEngine {
             if lhs.control.isStopped != rhs.control.isStopped && (lhs.reading.cpu < 1 && rhs.reading.cpu < 1) {
                 return lhs.control.isStopped
             }
-            return lhs.reading.cpu > rhs.reading.cpu
+            if lhs.reading.cpu != rhs.reading.cpu { return lhs.reading.cpu > rhs.reading.cpu }
+            if lhs.reading.gpuPercent != rhs.reading.gpuPercent { return lhs.reading.gpuPercent > rhs.reading.gpuPercent }
+            return lhs.reading.pid < rhs.reading.pid
         }.prefix(12).map(\.reading)
 
         let orphanedReadings: [ProcessReading] = activeRows.compactMap { row in
             row.reading.isOrphaned ? row.reading : nil
         }
         let orphaned = orphanedReadings.sorted { lhs, rhs in
-            if lhs.burnSeconds == rhs.burnSeconds { return lhs.cpu > rhs.cpu }
-            return lhs.burnSeconds > rhs.burnSeconds
+            if lhs.burnSeconds != rhs.burnSeconds { return lhs.burnSeconds > rhs.burnSeconds }
+            if lhs.cpu != rhs.cpu { return lhs.cpu > rhs.cpu }
+            return lhs.pid < rhs.pid
         }
 
         // Rank app groups by summed footprint over ALL processes, so idle memory holders still appear.
@@ -1942,7 +2181,7 @@ public final class SamplingEngine {
             cpuTemperature: cpuMean,
             cpuPeak: cpuPeak,
             gpuTemperature: gpuMean,
-            batteryTemperature: sensors.first { $0.group == "Battery" }?.value,
+            batteryTemperature: batteryTemp,
             fanRPM: fanRPM,
             fanCount: fanCount,
             fanMinimum: fanMin,
@@ -1972,7 +2211,7 @@ public final class SamplingEngine {
                 contributors,
                 evidenceSeconds: evidenceSeconds,
                 gpuUsage: validGPU,
-                charging: chargingRaw == 1,
+                charging: charging == true,
                 processesAvailable: counters != nil,
                 completeCoverage: completeCoverage
             ),
