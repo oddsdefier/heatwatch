@@ -11,8 +11,10 @@ This command builds the release app once. Both test suites link the same static 
 | GitHub Actions run | Apple silicon | Intel |
 | --- | --- | --- |
 | Pull request | macOS 15 | macOS 15 |
-| Push to `main` or manual branch run | macOS 26 | macOS 15 |
+| Manual branch run | macOS 26 | macOS 15 |
 | Release tag or manual tag run | macOS 26 | macOS 26 |
+
+CI tests the proposed merge on each pull request. A push to `main` starts no new build. After a direct push, or if the merged files differ from the tested files, select **Actions → CI → Run workflow** on `main`.
 
 Hosted Intel jobs set `SKIP_UI_CHECKS=1` because of Metal rendering failures. Run the UI checks on a real Intel Mac when you can. Check macOS 14 support manually. The suite requires Swift 6 or later, Python 3, and Apple's Command Line Tools. It downloads no test frameworks or Python packages.
 

@@ -13,7 +13,9 @@ block a separately downloaded build. Do not tell users to disable Gatekeeper.
    compatibility.
 3. Review the diff for private process data, credentials, machine-specific
    paths, and claims of proven heat causation.
-4. Merge to `main` and confirm that CI passes.
+4. Confirm that CI passes on the final pull request before merging to `main`.
+   If the merged files differ or you pushed directly, run CI manually on
+   `main` and wait for it to pass before tagging.
 
 ## Tag
 
