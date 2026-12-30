@@ -39,7 +39,7 @@ public struct SharedReadings: Encodable, Sendable {
     public static let currentProducer: String = {
         let raw = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let version = (raw?.isEmpty == false ? raw : nil) ?? "0.3.0"
+        let version = (raw?.isEmpty == false ? raw : nil) ?? "0.3.1"
         return "HeatWatch \(version)"
     }()
 
