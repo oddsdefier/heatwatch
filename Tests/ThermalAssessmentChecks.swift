@@ -160,6 +160,13 @@ enum ThermalAssessmentChecks {
         precondition(ThermalAssessment.projectAgents(from: obs, normalizeByChip: true, limit: 0).rows.isEmpty)
         precondition(ThermalAssessment.projectProcesses(from: obs, normalizeByChip: true, limit: 0).isEmpty)
 
+        // Plausible sensor temperature helper rejects 0°C, negative, >=150°C, and non-finite values.
+        for badTemp: Double? in [nil, 0, -5, 9.9, 150, 155, .nan, .infinity, -.infinity] {
+            precondition(ThermalAssessment.validTemperature(badTemp) == nil)
+        }
+        precondition(ThermalAssessment.validTemperature(10) == 10)
+        precondition(ThermalAssessment.validTemperature(149.9) == 149.9)
+
         // Double(Int.max) rounds up to 2^63 in binary64 and must never trap in Int(...) formatters.
         precondition(TemperatureUnit.celsius.format(Double(Int.max), decimals: 0, includeUnit: true) == "—°C")
         let percentScale = HeatScale(0, 100, unit: "%", source: "test", [("Low", 50, "", .low), ("High", 100, "", .high)])

@@ -257,7 +257,7 @@ struct InteractiveTrendScope<LiveControls: View>: View {
         let visibleHistory = summary.visible
         let low = summary.minConverted.map { (($0 - 4) / 5).rounded(.down) * 5 } ?? unit.convert(30)
         let high = summary.maxConverted.map { (($0 + 4) / 5).rounded(.up) * 5 } ?? unit.convert(80)
-        let cpuColor = (snapshot.cpuTemperature.flatMap { $0.isFinite ? $0 : nil } ?? 0) >= HeatStatus.hotThreshold
+        let cpuColor = (ThermalAssessment.validTemperature(snapshot.cpuTemperature) ?? 0) >= HeatStatus.hotThreshold
             ? Theme.coralFill(scheme)
             : Theme.amberFill(scheme)
         let gpuColor = Theme.sky(scheme)
@@ -266,10 +266,10 @@ struct InteractiveTrendScope<LiveControls: View>: View {
         let chartSummaryValue: String = {
             guard canScrub else { return "Collecting trend" }
             var parts: [String] = []
-            if let cpu = latestCPU?.cpu, cpu.isFinite {
+            if let cpu = ThermalAssessment.validTemperature(latestCPU?.cpu) {
                 parts.append("Latest CPU \(unit.format(cpu, decimals: 1, includeUnit: true))")
             }
-            if let gpu = visibleHistory.last(where: { $0.gpu?.isFinite == true })?.gpu {
+            if let gpu = visibleHistory.last(where: { ThermalAssessment.validTemperature($0.gpu) != nil })?.gpu {
                 parts.append("GPU \(unit.format(gpu, decimals: 1, includeUnit: true))")
             }
             return parts.isEmpty ? "No temperature readings" : parts.joined(separator: ", ")
@@ -346,7 +346,7 @@ struct InteractiveTrendScope<LiveControls: View>: View {
         var latestCPU: HistoryPoint?
         for point in history where point.date >= start && point.date <= end {
             visible.append(point)
-            if let cpu = point.cpu, cpu.isFinite {
+            if let cpu = ThermalAssessment.validTemperature(point.cpu) {
                 let converted = unit.convert(cpu)
                 if converted.isFinite {
                     if converted < minVal { minVal = converted }
@@ -354,7 +354,7 @@ struct InteractiveTrendScope<LiveControls: View>: View {
                 }
                 latestCPU = point
             }
-            if let gpu = point.gpu, gpu.isFinite {
+            if let gpu = ThermalAssessment.validTemperature(point.gpu) {
                 let converted = unit.convert(gpu)
                 if converted.isFinite {
                     if converted < minVal { minVal = converted }
@@ -471,8 +471,8 @@ private struct TrendScopeHeader<LiveControls: View>: View {
     private func scrubHeader(_ point: HistoryPoint, isPinned: Bool) -> some View {
         let top = point.likelyContributors.first
         let extraCount = max(0, point.likelyContributors.count - 1)
-        let validCPU = point.cpu.flatMap { $0.isFinite ? $0 : nil }
-        let validGPU = point.gpu.flatMap { $0.isFinite ? $0 : nil }
+        let validCPU = ThermalAssessment.validTemperature(point.cpu)
+        let validGPU = ThermalAssessment.validTemperature(point.gpu)
         let cpuReadingColor = (validCPU ?? 0) >= HeatStatus.hotThreshold
             ? Theme.coral(scheme)
             : Theme.amber(scheme)
@@ -648,14 +648,14 @@ private struct TrendChartCanvas: View, Equatable {
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
             }
             ForEach(visibleHistory) { point in
-                if let gpu = point.gpu, gpu.isFinite {
+                if let gpu = ThermalAssessment.validTemperature(point.gpu) {
                     LineMark(x: .value("Time", point.date), y: .value("Temperature", unit.convert(gpu)),
                              series: .value("Sensor", "GPU"))
                         .foregroundStyle(gpuColor)
                         .lineStyle(StrokeStyle(lineWidth: 1.3, lineCap: .round, dash: [3, 2.5]))
                         .interpolationMethod(.monotone)
                 }
-                if let cpu = point.cpu, cpu.isFinite {
+                if let cpu = ThermalAssessment.validTemperature(point.cpu) {
                     LineMark(x: .value("Time", point.date), y: .value("Temperature", unit.convert(cpu)),
                              series: .value("Sensor", "CPU"))
                         .foregroundStyle(cpuColor)

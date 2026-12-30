@@ -145,7 +145,7 @@ enum Explain {
     }
 
     static func cpu(_ snapshot: Snapshot, unit: TemperatureUnit) -> Explanation {
-        let cpuSensors = snapshot.sensors.filter { $0.group == "CPU" }
+        let cpuSensors = snapshot.sensors.filter { $0.group == "CPU" && ThermalAssessment.validTemperature($0.value) != nil }
         var note = snapshot.chip
         if snapshot.cpuCores > 0 {
             if snapshot.performanceCores > 0 || snapshot.efficiencyCores > 0 {
@@ -156,13 +156,13 @@ enum Explain {
         }
         return Explanation(title: "CPU temperature", body: "Average of the CPU core sensors.",
                            metrics: [LiveMetric(label: "Sampled", value: sampleTime(snapshot.date), tone: nil)],
-                           note: note, scale: .cpu, value: snapshot.cpuTemperature,
+                           note: note, scale: .cpu, value: ThermalAssessment.validTemperature(snapshot.cpuTemperature),
                            sensors: cpuSensors, temperatureUnit: unit)
     }
 
     static func peak(_ snapshot: Snapshot, unit: TemperatureUnit) -> Explanation {
         let hottest = snapshot.sensors
-            .filter { $0.group == "CPU" && $0.value.isFinite }
+            .filter { $0.group == "CPU" && ThermalAssessment.validTemperature($0.value) != nil }
             .max { $0.value < $1.value }
         var metrics: [LiveMetric] = []
         if let hottest {
@@ -201,7 +201,7 @@ enum Explain {
     }
 
     static func gpu(_ snapshot: Snapshot, unit: TemperatureUnit) -> Explanation {
-        let gpuSensors = snapshot.sensors.filter { $0.group == "GPU" }
+        let gpuSensors = snapshot.sensors.filter { $0.group == "GPU" && ThermalAssessment.validTemperature($0.value) != nil }
         var notes: [String] = []
         if let usage = snapshot.gpuUsage, usage.isFinite {
             let pct = Int(max(0, min(100, usage)).rounded())
@@ -220,7 +220,7 @@ enum Explain {
         }
         return Explanation(title: "GPU temperature", body: "Average of the GPU sensors.",
                            note: notes.isEmpty ? nil : notes.joined(separator: " · "),
-                           scale: .gpu, value: snapshot.gpuTemperature,
+                           scale: .gpu, value: ThermalAssessment.validTemperature(snapshot.gpuTemperature),
                            sensors: gpuSensors, temperatureUnit: unit)
     }
 
@@ -232,7 +232,7 @@ enum Explain {
         }
         return Explanation(title: "Battery", body: "Battery cell temperature.",
                            note: notes.isEmpty ? nil : notes.joined(separator: " · "),
-                           scale: .battery, value: snapshot.batteryTemperature,
+                           scale: .battery, value: ThermalAssessment.validTemperature(snapshot.batteryTemperature),
                            temperatureUnit: unit)
     }
 
@@ -831,7 +831,7 @@ private struct SensorBreakdown: View {
 
     var body: some View {
         let entries = sensors
-            .filter { $0.value.isFinite }
+            .filter { ThermalAssessment.validTemperature($0.value) != nil }
             .map { (sensor: $0, short: shortName($0)) }
             .sorted { lhs, rhs in
                 let comparison = lhs.short.localizedStandardCompare(rhs.short)

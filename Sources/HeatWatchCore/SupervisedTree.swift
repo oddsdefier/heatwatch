@@ -4,12 +4,18 @@ import Darwin
 /// Controls the process tree of one supervised command.
 /// The run loop and the signal handler use it from different threads, so one lock orders every operation.
 public final class SupervisedTree: @unchecked Sendable {
+    private enum PGIDOwner {
+        case pendingRoot
+        case leader(UInt64)
+        case leaderless
+    }
+
     private let rootPID: Int32
     private let adapter: any ProcessAdapter
     private let capture: @Sendable () -> [ProcessTreeNode]
     private let lock = NSLock()
     private var rootTarget: ProcessTarget?
-    private var ownedPGIDs: Set<Int32>
+    private var ownedPGIDLeaders: [Int32: PGIDOwner]
     private var knownTargets: Set<ProcessTarget> = []
     private var isTerminating = false
 
@@ -22,7 +28,7 @@ public final class SupervisedTree: @unchecked Sendable {
         self.rootPID = rootPID
         self.adapter = adapter
         self.capture = capture
-        ownedPGIDs = [rootPID]
+        ownedPGIDLeaders = [rootPID: .pendingRoot]
         lock.withLock { captureRoot(in: capture()) }
     }
 
@@ -82,12 +88,17 @@ public final class SupervisedTree: @unchecked Sendable {
         let target = ProcessTarget(pid: match.pid, birth: match.birth)
         rootTarget = target
         knownTargets.insert(target)
+        if rootPID > 1 && rootPID != adapter.selfPGID() {
+            ownedPGIDLeaders[rootPID] = .leader(target.birth)
+        }
     }
 
     private func currentTargets() -> [ProcessTarget] {
         let rawNodes = capture()
         captureRoot(in: rawNodes)
 
+        let selfPID = adapter.selfPID()
+        let selfPGID = adapter.selfPGID()
         let rootAlive: Bool
         let filteredNodes: [ProcessTreeNode]
         if let rootTarget {
@@ -98,23 +109,52 @@ public final class SupervisedTree: @unchecked Sendable {
             filteredNodes = rawNodes
         }
 
-        // Prune exited targets and retain only PGIDs still backed by live verified targets
-        // so a recycled child PID cannot pull an unrelated process group into the supervised tree.
+        // Track raw PID births before filtering so a recycled root PID invalidates its PGID too.
+        var rawBirthByPID: [Int32: UInt64] = [:]
+        rawBirthByPID.reserveCapacity(rawNodes.count)
+        for node in rawNodes where node.pid > 1 && node.pid != selfPID {
+            rawBirthByPID[node.pid] = node.birth
+        }
+
         knownTargets = knownTargets.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
+        var membersByPGID: [Int32: [ProcessTreeNode]] = [:]
         var liveNodesByTarget: [ProcessTarget: ProcessTreeNode] = [:]
         liveNodesByTarget.reserveCapacity(filteredNodes.count)
-        for node in filteredNodes {
+        for node in filteredNodes where node.pid > 1 && node.pid != selfPID {
             liveNodesByTarget[ProcessTarget(pid: node.pid, birth: node.birth)] = node
-        }
-        var livePGIDs = Set<Int32>()
-        if rootTarget == nil || rootAlive { livePGIDs.insert(rootPID) }
-        for target in knownTargets {
-            livePGIDs.insert(target.pid)
-            if let node = liveNodesByTarget[target], node.pgid > 1 {
-                livePGIDs.insert(node.pgid)
+            if node.pgid > 1 && node.pgid != selfPGID {
+                membersByPGID[node.pgid, default: []].append(node)
             }
         }
-        ownedPGIDs.formIntersection(livePGIDs)
+        for target in knownTargets {
+            if let node = liveNodesByTarget[target], node.pgid > 1, node.pgid != selfPGID,
+               ownedPGIDLeaders[node.pgid] == nil {
+                ownedPGIDLeaders[node.pgid] = rawBirthByPID[node.pgid].map(PGIDOwner.leader) ?? .leaderless
+            }
+        }
+
+        // Retain a tracked PGID while its leader is alive (matching birth) or while it remains a
+        // non-empty leaderless group without PID reuse; drop empty or recycled groups immediately.
+        ownedPGIDLeaders = ownedPGIDLeaders.filter { pgid, owner in
+            guard pgid > 1 && pgid != selfPGID else { return false }
+            switch owner {
+            case .pendingRoot:
+                return rootTarget == nil
+            case .leader(let leaderBirth):
+                if let liveBirth = rawBirthByPID[pgid] {
+                    return liveBirth == leaderBirth
+                }
+                if adapter.isAlive(pid: pgid, birth: leaderBirth) {
+                    return true
+                }
+                return !(membersByPGID[pgid]?.isEmpty ?? true)
+            case .leaderless:
+                if rawBirthByPID[pgid] != nil {
+                    return false
+                }
+                return !(membersByPGID[pgid]?.isEmpty ?? true)
+            }
+        }
 
         var targets = Set(ProcessController.terminationTargets(
             roots: rootAlive ? [rootPID] : [],
@@ -122,16 +162,18 @@ public final class SupervisedTree: @unchecked Sendable {
             includeBundleHelpers: false,
             in: filteredNodes,
             includeRoots: true,
-            excludedPID: adapter.selfPID(),
-            excludedPGID: adapter.selfPGID(),
-            extraOwnedPGIDs: ownedPGIDs
+            excludedPID: selfPID,
+            excludedPGID: selfPGID,
+            extraOwnedPGIDs: Set(ownedPGIDLeaders.keys)
         ))
         if let rootTarget, rootAlive {
             targets.insert(rootTarget)
         }
         targets.formUnion(knownTargets)
         knownTargets.formUnion(targets)
-        ownedPGIDs.formUnion(targets.map(\.pid))
+        for target in targets where target.pid > 1 && target.pid != selfPGID {
+            ownedPGIDLeaders[target.pid] = .leader(target.birth)
+        }
         return Array(targets)
     }
 }

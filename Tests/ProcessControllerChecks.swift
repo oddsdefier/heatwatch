@@ -200,6 +200,7 @@ enum ProcessControllerChecks {
         await checkForceKillCrushesRespawnAndFreezesFirst()
         await checkForceKillBootsOutLaunchAgentAndReportsProtectedLoginItem()
         await checkForceQuitCancelsInFlightGracefulQuit()
+        await checkCancelledForceKillDoesNotLeaveFrozen()
         await checkPIDReuseRejectionAndBusySemantics()
         print("Passed ProcessController graph, companion, launchd bootout, accessory SIGTERM, pause/resume, respawn kill, and force-override checks.")
     }
@@ -481,6 +482,49 @@ enum ProcessControllerChecks {
         let busyAfterForce = await controller.isBusy
         precondition(!busyAfterForce, "Controller must be idle after force teardown finishes")
         precondition(adapter.alivePIDs().isEmpty)
+    }
+
+    private static func checkCancelledForceKillDoesNotLeaveFrozen() async {
+        // Superseding a forceKillTree while wave 0 is inside onForceTerminateRoots (after SIGSTOP)
+        // must still finish SIGKILL on the already-frozen targets rather than leaving them suspended.
+        let adapter = FakeProcessAdapter([
+            .init(pid: 600, ppid: 1, pgid: 600, birth: 60),
+            .init(pid: 601, ppid: 600, pgid: 600, birth: 61),
+            .init(pid: 610, ppid: 1, pgid: 610, birth: 70)
+        ])
+        let controller = ProcessController(adapter: adapter)
+        let entered = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+
+        let firstForce = Task {
+            await controller.forceKillTree(
+                roots: [600],
+                bundlePath: nil,
+                includeBundleHelpers: false,
+                onForceTerminateRoots: {
+                    entered.continuation.yield()
+                    entered.continuation.finish()
+                    for await _ in release.stream { break }
+                }
+            )
+        }
+        for await _ in entered.stream { break }
+
+        // Start a superseding Force Quit on an unrelated tree (PID 610), cancelling the first one.
+        let secondForce = Task {
+            await controller.forceKillTree(roots: [610], bundlePath: nil, includeBundleHelpers: false)
+        }
+        await Task.yield()
+        release.continuation.yield()
+        release.continuation.finish()
+
+        let firstOutcome = await firstForce.value
+        let secondOutcome = await secondForce.value
+        precondition(firstOutcome == .cancelled, "Superseded forceKillTree must report .cancelled: \(firstOutcome)")
+        precondition(secondOutcome == .completed(stoppedCount: 1, remainingCount: 0),
+                     "Superseding forceKillTree must still complete: \(secondOutcome)")
+        precondition(adapter.alivePIDs().isEmpty,
+                     "Cancelled forceKillTree must never leave already-SIGSTOPped processes alive/frozen: \(adapter.alivePIDs())")
     }
 
     private static func checkPIDReuseRejectionAndBusySemantics() async {

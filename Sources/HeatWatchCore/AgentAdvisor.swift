@@ -112,8 +112,8 @@ public enum AgentAdvisor {
         }
         if snapshot.thermalState.isElevated {
             patterns.append("Active while macOS heat pressure is \(snapshot.thermalState.rawValue.lowercased()).")
-        } else if let cpuTemp = snapshot.cpuTemperature, cpuTemp.isFinite,
-                  cpuTemp >= HeatStatus.hotThreshold, cpuTemp < 150 {
+        } else if let cpuTemp = ThermalAssessment.validTemperature(snapshot.cpuTemperature),
+                  cpuTemp >= HeatStatus.hotThreshold {
             patterns.append("Active while CPU is hot (\(Int(cpuTemp.rounded()))°C).")
         }
         if isThrottled {
@@ -249,8 +249,8 @@ public enum AgentAdvisor {
             }
         }
 
-        if snapshot.charging == true, let batt = snapshot.batteryTemperature,
-           batt.isFinite, batt >= 38, batt < 150 {
+        if snapshot.charging == true, let batt = ThermalAssessment.validTemperature(snapshot.batteryTemperature),
+           batt >= 38 {
             items.insert(AgentAdviceItem(
                 id: "charging-heat",
                 title: "Avoid peak bursts while fast-charging",

@@ -1207,22 +1207,23 @@ public actor ProcessController {
                 ownedPGIDs: ownedPGIDs,
                 pruneDeadPGIDs: false
             )
-            if Task.isCancelled { break }
             tracked.formUnion(postStopFresh)
             ownedPGIDs.formUnion(postStopFresh.map(\.pid))
             let frozenAndLate = tracked.filter { adapter.isAlive(pid: $0.pid, birth: $0.birth) }
             for target in frozenAndLate where !stillAlive.contains(target) {
                 _ = adapter.signal(pid: target.pid, birth: target.birth, signal: SIGSTOP)
             }
-            if wave == 0, let onForceTerminateRoots {
+            if wave == 0, !Task.isCancelled, let onForceTerminateRoots {
                 await onForceTerminateRoots()
-                if Task.isCancelled { break }
             }
+            // Once a wave has sent SIGSTOP, always finish SIGKILL for frozen targets even on cancellation
+            // so a superseded Force Quit never leaves processes suspended indefinitely.
             for target in frozenAndLate {
                 if adapter.signal(pid: target.pid, birth: target.birth, signal: SIGKILL) == .sent {
                     killed.insert(target)
                 }
             }
+            if Task.isCancelled { break }
         }
 
         for _ in 0..<4 {

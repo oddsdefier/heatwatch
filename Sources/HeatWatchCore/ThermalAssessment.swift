@@ -19,8 +19,7 @@ public enum HeatStatus: String, CaseIterable, Equatable, Sendable {
         case .normal: break
         case .unknown: return .unavailable
         }
-        guard let cpuTemperature, cpuTemperature.isFinite,
-              cpuTemperature >= 10, cpuTemperature < 150 else { return .unavailable }
+        guard let cpuTemperature = ThermalAssessment.validTemperature(cpuTemperature) else { return .unavailable }
         if cpuTemperature < warmThreshold { return .ok }
         if cpuTemperature < hotThreshold { return .warm }
         return .hot
@@ -297,6 +296,12 @@ public enum ThermalAssessment {
         HeatStatus.evaluate(cpuTemperature: snapshot.cpuTemperature, thermalState: snapshot.thermalState)
     }
 
+    /// Returns `value` when it lies in the plausible sensor range (10 to 150 °C); otherwise `nil`.
+    public static func validTemperature(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value >= 10, value < 150 else { return nil }
+        return value
+    }
+
     /// Safe worker count for job flags. The minimum is 1, because job flags reject 0.
     /// The budget can still advise 0 workers when it says stop.
     public static func sustainedWorkers(for snapshot: Snapshot) -> Int {
@@ -314,11 +319,11 @@ public enum ThermalAssessment {
             if factor <= 0 { return 0 }
             return max(1, Int((Double(cores) * factor).rounded(.down)))
         }
-        let validTemp = snapshot.cpuTemperature.flatMap { $0.isFinite && $0 >= 10 && $0 < 150 ? $0 : nil }
+        let validTemp = validTemperature(snapshot.cpuTemperature)
         let tempText = validTemp.map { String(format: "%.1f°C", $0) } ?? "unavailable"
         let slope = snapshot.cpuTrendPerMinute.flatMap { $0.isFinite ? $0 : nil }
         let slopeNote = slope.flatMap { abs($0) >= 0.8 ? String(format: " (%+.1f°C/min)", $0) : nil } ?? ""
-        let validBatt = snapshot.batteryTemperature.flatMap { $0.isFinite && $0 >= 10 && $0 < 150 ? $0 : nil }
+        let validBatt = validTemperature(snapshot.batteryTemperature)
         let hotBatteryCharging = (snapshot.charging == true) && ((validBatt ?? 0) >= 42)
         let highFan: Bool = {
             guard let rpm = snapshot.fanRPM, rpm.isFinite, rpm >= 0,
@@ -431,7 +436,7 @@ public enum ThermalAssessment {
         allowReduced: Bool = true
     ) -> GateResult {
         let evaluatedBudget = budget(for: snapshot)
-        let validCPU = snapshot.cpuTemperature.flatMap { $0.isFinite && $0 >= 10 && $0 < 150 ? $0 : nil }
+        let validCPU = validTemperature(snapshot.cpuTemperature)
         let roundedCPU = validCPU.map { ($0 * 10).rounded() / 10 }
         if evaluatedBudget.level == .stop || evaluatedBudget.level == .cooldown {
             return GateResult(

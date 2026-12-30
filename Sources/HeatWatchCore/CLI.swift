@@ -615,7 +615,7 @@ public enum HeatWatchCLI {
                     return 2
                 }
                 let raw = args[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !raw.isEmpty, raw != "--" else {
+                guard !raw.isEmpty, !raw.hasPrefix("-") else {
                     adapter.writeStderr("HeatWatch: Missing value for --agent.")
                     return 2
                 }

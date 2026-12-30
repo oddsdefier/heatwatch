@@ -273,7 +273,7 @@ public struct AgentGuardEngine: Sendable {
                 }
             } else if restoreIsDue {
                 let isCoolEnough = snapshot.thermalState == .normal
-                    && (snapshot.cpuTemperature.map { $0.isFinite && $0 >= 10 && $0 < Self.coolRestoreTempC } ?? false)
+                    && (ThermalAssessment.validTemperature(snapshot.cpuTemperature).map { $0 < Self.coolRestoreTempC } ?? false)
                 if isCoolEnough {
                     if coolSince == nil || now < coolSince! { coolSince = now }
                     if now.timeIntervalSince(coolSince!) >= Self.coolRestoreDelaySeconds {
@@ -473,9 +473,8 @@ public struct GuardActivityLog: Equatable, Sendable {
         case .warning, .critical:
             heat = "Heat pressure \(snapshot.thermalState.rawValue.lowercased())"
         default:
-            let temp = snapshot.cpuTemperature.flatMap {
-                $0.isFinite && $0 >= 10 && $0 < 150 ? String(format: "%.0f°C", $0) : nil
-            } ?? "temperature unavailable"
+            let temp = ThermalAssessment.validTemperature(snapshot.cpuTemperature)
+                .map { String(format: "%.0f°C", $0) } ?? "temperature unavailable"
             heat = "CPU hot for \(Int(AgentGuardEngine.hotThrottleDelaySeconds))s+ (\(temp))"
         }
         return "\(heat). \(load); limit \(Int(AgentGuardEngine.agentThrottleCPU))%."

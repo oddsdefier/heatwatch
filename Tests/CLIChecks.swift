@@ -166,18 +166,22 @@ enum CLIChecks {
         precondition(!tree.setPaused(true), "A pause after terminate would block the exit")
         precondition(!tree.setThrottled(true), "A throttle after terminate must be blocked")
 
-        // PID reuse safety: if root PID 60 exits and a new process reuses PID 60 with birth 999, never signal it.
+        // PID reuse safety: if root PID 60 exits and a new process reuses PID 60 with birth 999
+        // and spawns child 65 in PGID 60, never signal either.
         let reuseLog = TreeLog([
-            ProcessTreeNode(pid: 60, ppid: 50, pgid: 50, birth: 6),
-            ProcessTreeNode(pid: 61, ppid: 60, pgid: 50, birth: 7)
+            ProcessTreeNode(pid: 60, ppid: 50, pgid: 60, birth: 6),
+            ProcessTreeNode(pid: 61, ppid: 60, pgid: 60, birth: 7)
         ])
         let reuseTree = SupervisedTree(rootPID: 60, adapter: reuseLog) { reuseLog.nodes }
         precondition(reuseTree.setPaused(true))
-        reuseLog.nodes = [ProcessTreeNode(pid: 60, ppid: 1, pgid: 60, birth: 999)]
+        reuseLog.nodes = [
+            ProcessTreeNode(pid: 60, ppid: 1, pgid: 60, birth: 999),
+            ProcessTreeNode(pid: 65, ppid: 60, pgid: 60, birth: 1000)
+        ]
         reuseLog.signals = [:]
-        precondition(!reuseTree.setPaused(false) && reuseLog.signals.isEmpty, "Reused root PID must never be signalled")
+        precondition(!reuseTree.setPaused(false) && reuseLog.signals.isEmpty, "Reused root PID and its new children must never be signalled")
         reuseTree.terminate()
-        precondition(reuseLog.signals.isEmpty, "Terminate must never signal reused root PID")
+        precondition(reuseLog.signals.isEmpty, "Terminate must never signal reused root PID or its new PGID")
 
         // Recycled child PID reuse safety: exited child 61's PID reused as a new process group leader must never be pulled in.
         let childReuseLog = TreeLog([
@@ -196,6 +200,23 @@ enum CLIChecks {
         childReuseTree.terminate()
         precondition(childReuseLog.signals == [60: [SIGCONT, SIGTERM]],
                      "Recycled child PID and its new PGID must never be signalled: \(childReuseLog.signals)")
+
+        // Surviving leaderless child PGID: child 61 creates group 61, forks worker 63, and exits before 63 is observed.
+        let leaderlessLog = TreeLog([
+            ProcessTreeNode(pid: 60, ppid: 50, pgid: 60, birth: 6),
+            ProcessTreeNode(pid: 61, ppid: 60, pgid: 61, birth: 7)
+        ])
+        let leaderlessTree = SupervisedTree(rootPID: 60, adapter: leaderlessLog) { leaderlessLog.nodes }
+        precondition(leaderlessTree.setPaused(true))
+        // Child 61 exited without PID reuse, leaving reparented worker 63 in PGID 61.
+        leaderlessLog.nodes = [
+            ProcessTreeNode(pid: 60, ppid: 50, pgid: 60, birth: 6),
+            ProcessTreeNode(pid: 63, ppid: 1, pgid: 61, birth: 12)
+        ]
+        leaderlessLog.signals = [:]
+        leaderlessTree.terminate()
+        precondition(leaderlessLog.signals == [60: [SIGCONT, SIGTERM], 63: [SIGCONT, SIGTERM]],
+                     "Leaderless child-led PGID surviving without PID reuse must still be terminated: \(leaderlessLog.signals)")
     }
 
     static func run() {
@@ -315,6 +336,7 @@ enum CLIChecks {
             ["HeatWatch", "run"],
             ["HeatWatch", "run", "--"],
             ["HeatWatch", "run", "--agent"],
+            ["HeatWatch", "run", "--agent", "--e-cores", "--", "echo", "hi"],
             ["HeatWatch", "run", "--bogus", "--", "echo", "hi"],
             ["HeatWatch", "run", "--throttle-temp", "90", "--max-temp", "80", "--", "echo", "hi"],
             ["HeatWatch", "run", "--max-temp", "10", "--", "echo", "hi"]

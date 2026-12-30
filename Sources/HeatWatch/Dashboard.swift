@@ -223,8 +223,8 @@ struct Dashboard: View {
     private func hero(_ snapshot: Snapshot) -> some View {
         let status = ThermalAssessment.status(for: snapshot)
         let unit = preferences.temperatureUnit
-        let validCPU = snapshot.cpuTemperature.flatMap { $0.isFinite ? $0 : nil }
-        let validPeak = snapshot.cpuPeak.flatMap { $0.isFinite ? $0 : nil }
+        let validCPU = ThermalAssessment.validTemperature(snapshot.cpuTemperature)
+        let validPeak = ThermalAssessment.validTemperature(snapshot.cpuPeak)
         let validSlope = snapshot.cpuTrendPerMinute.flatMap { $0.isFinite ? $0 : nil }
         let cpuSpoken: String = {
             let temp = validCPU.map { unit.format($0, decimals: 1, includeUnit: true) } ?? "Unavailable"
@@ -368,9 +368,9 @@ struct Dashboard: View {
 
     private func instrumentBlock(_ snapshot: Snapshot) -> some View {
         let unit = preferences.temperatureUnit
-        let validGPU = snapshot.gpuTemperature.flatMap { $0.isFinite ? $0 : nil }
+        let validGPU = ThermalAssessment.validTemperature(snapshot.gpuTemperature)
         let validGPUUsage = snapshot.gpuUsage.flatMap { $0.isFinite ? max(0, min(100, $0)) : nil }
-        let validBattery = snapshot.batteryTemperature.flatMap { $0.isFinite ? $0 : nil }
+        let validBattery = ThermalAssessment.validTemperature(snapshot.batteryTemperature)
         let validFanRPM = snapshot.fanRPM.flatMap { $0.isFinite ? max(0, $0) : nil }
         let isFanless = snapshot.fanCount == 0 && validFanRPM == nil
         let isStopped = validFanRPM == 0

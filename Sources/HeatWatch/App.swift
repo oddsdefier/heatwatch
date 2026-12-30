@@ -562,8 +562,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let status = ThermalAssessment.status(for: snapshot)
         updateStatusSymbol(status)
-        let tempFull = snapshot.cpuTemperature.map { unit.format($0, decimals: 0, includeUnit: true) } ?? "—\(unit.label)"
-        let tempCompact = snapshot.cpuTemperature.map { unit.format($0, decimals: 0, includeUnit: false) } ?? "—°"
+        let validCPU = ThermalAssessment.validTemperature(snapshot.cpuTemperature)
+        let tempFull = validCPU.map { unit.format($0, decimals: 0, includeUnit: true) } ?? "—\(unit.label)"
+        let tempCompact = validCPU.map { unit.format($0, decimals: 0, includeUnit: false) } ?? "—°"
         let title: String
         switch preferences.menuBarStyle {
         case .full:
